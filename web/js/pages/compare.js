@@ -5,7 +5,8 @@ export const title = 'Сравнение';
 
 function runOption(r, selected) {
   const ss = r.testOperator ? ` · ${r.testOperator}` : '';
-  return html`<option value="${r.id}" ${selected ? 'selected' : ''}>#${r.id} ${r.title}${ss} · ${fmtDate(r.finishedAt)}</option>`;
+  const mcp = r.mcpFile ? ` · MCP ${r.mcpFile}` : '';
+  return html`<option value="${r.id}" ${selected ? 'selected' : ''}>#${r.id} ${r.title}${ss}${mcp} · ${fmtDate(r.finishedAt)}</option>`;
 }
 
 // Доли от 0 до 1: метрики аналитика. Δ = B − A, как ΔM1 = M1_after − M1_before в документе аналитика.
@@ -56,7 +57,7 @@ export async function render(ctx) {
   let b = Number(ctx.query.get('b')) || null;
   if (b && !a) {
     const rb = done.find((r) => r.id === b);
-    a = done.find((r) => r.id !== b && r.configId !== rb?.configId && r.type === rb?.type)?.id ?? done.find((r) => r.id !== b)?.id ?? null;
+    a = done.find((r) => r.id !== b && (r.configId !== rb?.configId || (r.mcpFile ?? null) !== (rb?.mcpFile ?? null)) && r.type === rb?.type)?.id ?? done.find((r) => r.id !== b)?.id ?? null;
   }
   if (!a && !b && done.length >= 2) {
     b = done[0].id;
@@ -68,10 +69,11 @@ export async function render(ctx) {
   const pickA = html`<label class="field"><span class="lbl">Прогон A</span><select class="input" data-change="pick" data-side="a">${done.map((r) => runOption(r, r.id === a))}</select></label>`;
   const pickB = html`<label class="field"><span class="lbl">Прогон B</span><select class="input" data-change="pick" data-side="b">${done.map((r) => runOption(r, r.id === b))}</select></label>`;
   const opOf = (x) => html`<span class="pill">${x.testOperator}</span>`;
+  const mcpOf = (x) => (x.mcpFile ? html`<span class="pill mono">${icon('file', 's14')}${x.mcpFile}</span>` : '');
   const scored = c.cases.some((x) => x.a?.scores || x.b?.scores);
   return html`${head}
 <div class="pair">${pickA}<button class="btn ghost sq" type="button" data-action="swap" aria-label="Поменять прогоны местами" style="align-self: end">${icon('swap')}</button>${pickB}</div>
-<div class="row" style="gap: 8px">${typeBadge(c.a.type)}<a href="/runs/${c.a.id}">#${c.a.id}</a>${opOf(c.a)}${icon('arrow', 's14 t3')}${typeBadge(c.b.type)}<a href="/runs/${c.b.id}">#${c.b.id}</a>${opOf(c.b)}</div>
+<div class="row" style="gap: 8px">${typeBadge(c.a.type)}<a href="/runs/${c.a.id}">#${c.a.id}</a>${opOf(c.a)}${mcpOf(c.a)}${icon('arrow', 's14 t3')}${typeBadge(c.b.type)}<a href="/runs/${c.b.id}">#${c.b.id}</a>${opOf(c.b)}${mcpOf(c.b)}</div>
 <section class="split" aria-labelledby="cmp-h">
 <div class="mn sec" style="gap: 6px">
 <div class="sec-h" style="padding-bottom: 10px"><h2 class="h2" id="cmp-h">Сопоставимость условий</h2><span class="pill ${c.comparable ? 'pass' : 'na'} note">${c.comparable ? icon('check') : ''}${c.conclusion}</span></div>

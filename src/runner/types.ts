@@ -1,7 +1,7 @@
 // Сохраняемая запись прогона: настройки, план, линии (повторения) с тестовыми операторами, элементы корзины, проходы curator, итоги.
 import type { ExecStats, Outcome } from '../execution/evaluate.js';
 import type { CheckItem } from '../execution/events.js';
-import type { BasketDef, CuratorPolicy, Issue, Limits } from '../config/types.js';
+import type { BasketDef, CuratorPolicy, Issue, Limits, McpOverrideDiff } from '../config/types.js';
 import type { PlanStep } from './plan.js';
 import type { MetricAvailability } from './resolve.js';
 import type { HttpExchange } from '../util/httplog.js';
@@ -163,7 +163,7 @@ export interface RunRecord {
     retries?: number;
     /** operatorCheck — подсказка конца хода в проверяющей корзине; в записях до 12.11.2026 её нет. */
     prompts: { operator: string; operatorCheck?: string; judge: string; answerJudge?: string };
-    contract: { file: string; hash: string; version: string; conditional: boolean };
+    contract: { file: string; hash: string; version: string; conditional: boolean; override?: { name: string; diff: McpOverrideDiff } };
   };
   /** Входные данные прогона: копии файлов в snapshot/ и значимые настройки окружения; settings — null в записях до 28.10.2026. */
   snapshot: { createdAt: string; files: SnapshotFile[]; settings: InputSetting[] | null };

@@ -19,7 +19,7 @@ function runningCard(r) {
   const phase = p.phase ? ` · ${p.phase}` : '';
   return html`<article class="card p24" style="display: flex; flex-direction: column; gap: 18px">
 <div class="row" style="justify-content: space-between">${typeBadge(r.type)}${runStatus(r, r.startedAt ? fmtDur(since(r.startedAt)) : '')}</div>
-<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${r.configFile}</span></div>
+<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${r.configFile}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
 <div class="col" style="gap: 8px">
 ${lineBars(r.bars)}
 <span class="sm t2">${r.bars.length > 1 ? linesProgress(r.bars) : `${p.pos ? `Решение ${p.pos} из ${p.total}` : `Готово ${p.done} из ${p.total}`}${phase}`}</span>
@@ -35,7 +35,7 @@ ${lineBars(r.bars)}
 function queuedCard(r, ahead) {
   return html`<article class="soft p24" style="display: flex; flex-direction: column; gap: 18px">
 <div class="row" style="justify-content: space-between">${typeBadge(r.type)}<span class="st"><span class="dot queue"></span>В очереди${r.startAt ? ` · старт ${fmtDate(r.startAt)}` : ''}</span></div>
-<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${r.configFile}</span></div>
+<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${r.configFile}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
 <span class="sm t2">${ahead.length ? `Начнётся после ${ahead.map((x) => `#${x.id}`).join(', ')} · ` : 'Ждёт свободную сессию агента · '}${r.progress.total} ${plural(r.progress.total, 'решение', 'решения', 'решений')}${r.type === 'checking' ? ' · capture и curator выключены' : ''}</span>
 <div class="row" style="margin-top: auto"><button class="btn ghost" type="button" style="margin-left: -18px" data-action="stop" data-id="${r.id}">Убрать из очереди</button></div>
 </article>`;
@@ -77,7 +77,7 @@ function comparePair(done) {
   const checks = done.filter((r) => r.type === 'checking' && r.status === 'completed');
   for (let i = 0; i < checks.length; i++) {
     const b = checks[i];
-    const a = checks.slice(i + 1).find((x) => x.configId !== b.configId || x.testOperator !== b.testOperator);
+    const a = checks.slice(i + 1).find((x) => x.configId !== b.configId || x.testOperator !== b.testOperator || (x.mcpFile ?? null) !== (b.mcpFile ?? null));
     if (a) return [a, b];
   }
   return null;
@@ -101,7 +101,7 @@ export async function render() {
   const pair = comparePair(done);
   const now = [...active.map(runningCard), ...manual.map(manualCard), ...queued.map((r, i) => queuedCard(r, [...active, ...queued.slice(0, i)]))];
   return html`<header class="ph">
-<div class="ph-t"><h1 class="h1">Прогоны</h1><p class="lede">Корзины выполняются на стенде по мере освобождения сессий агента. Ручные кейсы идут в свободных сессиях.</p></div>
+<div class="ph-t"><h1 class="h1">Прогоны</h1><p class="lede">Прогоны выполняются по одному в порядке очереди. Ручные кейсы идут в свободных сессиях, когда нет прогона с подменённым MCP.</p></div>
 <div class="ph-a"><a class="btn" href="/manual">${icon('chat')}Ручной кейс</a><a class="btn pri" href="/runs/new">${icon('play')}Запустить прогон</a></div>
 </header>
 <section class="sec" aria-labelledby="now-h">
@@ -115,7 +115,7 @@ ${done.length
 <thead><tr><th>Прогон</th><th>Тип</th><th>Тестовый оператор</th><th title="${SCORE_HINT}">Балл</th><th>Успех среди оценённых</th><th>Вне оценки</th><th class="r">Завершён</th><th aria-label="Удаление"></th></tr></thead>
 <tbody>${done.map(
         (r) => html`<tr>
-<td><a class="rl" href="/runs/${r.id}">#${r.id} ${r.title}</a><div class="cap mono">${r.configFile}</div></td>
+<td><a class="rl" href="/runs/${r.id}">#${r.id} ${r.title}</a><div class="cap mono">${r.configFile}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</div></td>
 <td>${typeBadge(r.type)}</td>
 <td class="t2">${r.testOperator}</td>
 <td>${scoreCell(r)}</td>

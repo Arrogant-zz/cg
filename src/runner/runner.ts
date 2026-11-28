@@ -3,7 +3,7 @@
 // Повтор на месте после технического сбоя, дозапуск завершённого прогона и переоценка — решение владельца от 12.11.2026 (rerun.ts).
 import path from 'node:path';
 import type { App } from '../app.js';
-import type { CaseDef, SolutionDef } from '../config/types.js';
+import type { CaseDef, ContractDef, SolutionDef } from '../config/types.js';
 import { Execution } from '../execution/execution.js';
 import { AgentChannel } from '../execution/channel.js';
 import { runDialog } from '../execution/dialog.js';
@@ -65,6 +65,14 @@ interface Live {
   hold: OperatorHold;
   /** Дозапуск; нет — первый запуск прогона. */
   job?: Job;
+  /** Подменённый или отличающийся от текущего config/contracts/tools.json контракт: tools/list переключается на него. */
+  customMcp: boolean;
+  /** Имя подложенного файла MCP для журнала стенда и предупреждений; null — базовый контракт. */
+  mcpName: string | null;
+  /** После старта прогона агент хотя бы раз запросил tools/list. */
+  mcpListed: boolean;
+  /** Предупреждение о вызове tools/call без свежего tools/list уже записано. */
+  mcpWarned: boolean;
 }
 
 interface Deps {
@@ -236,6 +244,12 @@ export class RunManager {
       }
       const contract = r.contract;
 
+      const savedOverrides: Record<string, unknown> = {};
+      if (overrides.continueFrom !== undefined) savedOverrides.continueFrom = overrides.continueFrom;
+      if (overrides.mcpTools && contract) {
+        savedOverrides.mcpTools = { name: overrides.mcpTools.name, sha256: sha256(contract.source.text) };
+      }
+
       const lines: LineRecord[] = [];
       for (let li = 1; li <= r.repetitions; li++) lines.push(this.newLine(li, r));
       const run: RunRecord = {
@@ -252,7 +266,7 @@ export class RunManager {
         startAt: r.startAt,
         startedAt: null,
         finishedAt: null,
-        overrides: { ...overrides },
+        overrides: savedOverrides,
         settings: {
           basket: { id: r.basket.id, title: r.basket.title, file: r.basket.source.file, hash: r.basket.source.hash, type: r.basket.type, curator: r.basket.curator, checking: r.basket.checking, items: r.items.filter((i) => i.kind === 'solution').length },
           agent: { id: r.agent.id, title: r.agent.title, file: r.agent.source.file, hash: r.agent.source.hash, build: r.agent.build, model: r.agent.model, learningKit: r.agent.learningKit },
@@ -264,7 +278,15 @@ export class RunManager {
           repetitions: r.repetitions,
           retries: r.retries,
           prompts: { operator: OPERATOR_PROMPT_VERSION, operatorCheck: OPERATOR_CHECK_PROMPT_VERSION, judge: JUDGE_PROMPT_VERSION, answerJudge: ANSWER_JUDGE_PROMPT_VERSION },
-          contract: contract ? { file: contract.source.file, hash: contract.source.hash, version: contract.version, conditional: contract.conditional } : { file: '', hash: '', version: '', conditional: true },
+          contract: contract
+            ? {
+                file: contract.source.file,
+                hash: contract.source.hash,
+                version: contract.version,
+                conditional: contract.conditional,
+                ...(r.mcpOverride ? { override: r.mcpOverride } : {}),
+              }
+            : { file: '', hash: '', version: '', conditional: true },
         },
         snapshot: { createdAt, files: snapFiles, settings: preview.inputs.settings },
         plan: preview.plan,
@@ -276,7 +298,17 @@ export class RunManager {
         summary: null,
       };
       this.runs.set(id, run);
-      this.live.set(id, { abort: new AbortController(), resolved: r, execs: new Map(), started: false, hold });
+      this.live.set(id, {
+        abort: new AbortController(),
+        resolved: r,
+        execs: new Map(),
+        started: false,
+        hold,
+        customMcp: !!r.mcpOverride,
+        mcpName: r.mcpOverride?.name ?? null,
+        mcpListed: false,
+        mcpWarned: false,
+      });
       queued = true;
       await app.store.saveRun(run);
       this.publish(run);
@@ -356,6 +388,7 @@ export class RunManager {
       job.rerun.finishedAt = nowIso();
       await this.app.store.saveRun(run);
       this.publish(run);
+      setImmediate(() => this.tick());
       return run;
     }
     if (run.status === 'queued') {
@@ -368,6 +401,7 @@ export class RunManager {
       this.live.delete(id);
       await this.app.store.saveRun(run);
       this.publish(run);
+      setImmediate(() => this.tick());
       return run;
     }
     if (run.status !== 'running' || !live) throw new HttpError(409, 'Прогон уже завершён');
@@ -402,12 +436,56 @@ export class RunManager {
     log.info(`Прогон #${id} удалён`);
   }
 
-  private tick(): void {
+  /** Контракт активного сейчас прогона для tools/list (кроме переоценки без обращений к агенту). */
+  activeMcpContract(): { runId: number; contract: ContractDef; custom: boolean; name: string | null } | null {
+    for (const [runId, live] of this.live) {
+      if (!live.started || live.job?.rerun.kind === 'reevaluate') continue;
+      const c = live.resolved.contract;
+      if (c) return { runId, contract: c, custom: live.customMcp, name: live.mcpName };
+    }
+    return null;
+  }
+
+  /** Агент запросил tools/list во время активного прогона: обновлённый список инструментов получен. */
+  noteToolsListed(): void {
+    for (const [runId, live] of this.live) {
+      if (!live.started || live.job?.rerun.kind === 'reevaluate') continue;
+      if (live.customMcp && !live.mcpListed) {
+        live.mcpListed = true;
+        this.app.stand.add('info', 'mcp.tools_list', `Агент запросил tools/list для прогона #${runId}${live.mcpName ? ` (${live.mcpName})` : ''}`);
+      } else {
+        live.mcpListed = true;
+      }
+      return;
+    }
+  }
+
+  /** Вызов tools/call во время прогона: если подменённый tools/list ещё не запрашивался — предупреждаем один раз. */
+  noteToolCalled(runId: number): void {
+    const live = this.live.get(runId);
+    if (!live || !live.started || !live.customMcp || live.mcpListed || live.mcpWarned) return;
+    live.mcpWarned = true;
+    const label = live.mcpName ? `«${live.mcpName}»` : 'подменённым файлом MCP';
+    const msg = `Агент вызвал инструмент в прогоне #${runId}, не запросив обновлённый tools/list для ${label}: возможно, агент кэширует прежний список инструментов`;
+    this.app.stand.add('warn', 'mcp.stale_tools', msg, { runId, file: live.mcpName });
+    const run = this.runs.get(runId);
+    if (run) {
+      run.warnings.push({ severity: 'warning', file: live.mcpName ?? 'contracts/tools.json', reason: msg });
+      this.scheduleSave(run);
+    }
+  }
+
+  tick(): void {
+    // Глобально выполняется не больше одного прогона в моменте (решение владельца от 28.11.2026):
+    // остальные ждут в очереди по порядку номеров.
+    if ([...this.live.values()].some((l) => l.started)) return;
     for (const run of [...this.runs.values()].sort((a, b) => a.id - b.id)) {
       if (run.status !== 'queued') continue;
       const live = this.live.get(run.id);
       if (!live || live.started) continue;
       if (run.startAt && Date.parse(run.startAt) > Date.now()) continue;
+      // Прогон с подменённым MCP-файлом ждёт закрытия активных ручных сессий, не перебивая их tools/list и сохраняя порядок очереди.
+      if (live.customMcp && this.app.manual.hasActive()) return;
       live.started = true;
       this.execute(run, live).catch((e) => {
         log.error(`Прогон #${run.id} упал`, e);
@@ -417,6 +495,7 @@ export class RunManager {
         if (live.job) Object.assign(live.job.rerun, { status: 'failed', error: run.error, finishedAt: run.finishedAt });
         this.scheduleSave(run, true);
       });
+      return;
     }
   }
 
@@ -440,6 +519,7 @@ export class RunManager {
       live.hold.release();
       this.live.delete(run.id);
       for (const k of [...this.frozen.keys()]) if (k.startsWith(`${run.id}/`)) this.frozen.delete(k);
+      setImmediate(() => this.tick());
     }
     await this.app.store.saveRun(run);
     this.publish(run);
@@ -878,7 +958,21 @@ export class RunManager {
     }
     run.reruns.push(rerun);
     run.status = 'queued';
-    this.live.set(id, { abort: new AbortController(), resolved: snap.resolved!, execs: new Map(), started: false, hold, job: { rerun, lines: jobLines, began: false } });
+    const snapSha = snap.resolved!.contract ? sha256(snap.resolved!.contract.source.text) : null;
+    const curSha = this.app.registry.contract ? sha256(this.app.registry.contract.source.text) : null;
+    const customMcp = kind !== 'reevaluate' && (!!run.settings.contract.override || (snapSha !== null && snapSha !== curSha));
+    this.live.set(id, {
+      abort: new AbortController(),
+      resolved: snap.resolved!,
+      execs: new Map(),
+      started: false,
+      hold,
+      job: { rerun, lines: jobLines, began: false },
+      customMcp,
+      mcpName: run.settings.contract.override?.name ?? null,
+      mcpListed: false,
+      mcpWarned: false,
+    });
     try {
       await this.app.store.saveRun(run);
     } catch (e) {

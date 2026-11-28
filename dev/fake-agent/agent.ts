@@ -240,10 +240,19 @@ export class Workspace {
 
 export class McpClient {
   private session: string | null = null;
+  /** Последний список инструментов, полученный из tools/list. */
+  tools: Record<string, unknown>[] | null = null;
   constructor(
     private url: string,
     private timeoutMs: number,
+    private skipToolsList = false,
   ) {}
+
+  /** Сброс MCP-сессии (как disposeSession в OpenClaw при /reset): следующее обращение заново запросит tools/list. */
+  reset(): void {
+    this.session = null;
+    this.tools = null;
+  }
 
   private async rpc(body: unknown, headers: Record<string, string> = {}): Promise<any> {
     const res = await fetch(this.url, {
@@ -266,6 +275,10 @@ export class McpClient {
     if (this.session) return;
     await this.rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fake-agent', version: '0.1.0' } } });
     await this.rpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    if (!this.skipToolsList) {
+      const listed = await this.rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+      this.tools = Array.isArray(listed?.tools) ? listed.tools : [];
+    }
   }
 
   async call(name: string, args: Record<string, unknown>, taskId: string): Promise<{ isError: boolean; text: string; json: any }> {
@@ -341,6 +354,7 @@ export class FakeAgent {
     if (t === '/reset' || t.startsWith('/reset ')) {
       if (this.dialog) this.lastDialog = this.dialog;
       this.dialog = null;
+      this.mcp.reset();
       return 'Контекст сброшен. Готов к новому обращению.';
     }
     if (t.startsWith('/case-capture')) {

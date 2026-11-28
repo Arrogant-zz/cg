@@ -3,6 +3,7 @@ import type { App } from '../app.js';
 import { renderStartMessage } from '../execution/dialog.js';
 import type { CaseDef, Issue, StubDef } from '../config/types.js';
 import { resolveEnvRefs } from '../config/loader.js';
+import { formatOverrideDiff } from '../config/contract-override.js';
 import { buildPlan, describePlan } from '../runner/plan.js';
 import { resolveRun, type RunOverrides } from '../runner/resolve.js';
 import { stepLabel, stepsAfter } from '../runner/operators.js';
@@ -291,6 +292,10 @@ export function preview(app: App, id: string, overrides: RunOverrides) {
   const continueOptions = runs
     .filter((x) => FINISHED.has(x.status) && x.settings.agent.id === cfg?.agent && x.lines.some((l) => l.senderId))
     .map((x) => ({ id: x.id, title: x.title, type: x.type, configId: x.configId, finishedAt: x.finishedAt, lines: x.lines.length, testOperator: operatorLabel(x), later: later(x) }));
+  const safeOverrides = {
+    ...(overrides.continueFrom !== undefined ? { continueFrom: overrides.continueFrom } : {}),
+    ...(overrides.mcpTools ? { mcpTools: { name: overrides.mcpTools.name } } : {}),
+  };
   return {
     ok: p.ok,
     issues: p.issues,
@@ -300,7 +305,17 @@ export function preview(app: App, id: string, overrides: RunOverrides) {
     files: p.involvedFiles.length,
     queueAhead: queued.map((x) => ({ id: x.id, title: x.title, status: x.status })),
     sessions: { used: app.sessions.used, capacity: app.sessions.capacity },
-    overrides,
+    overrides: safeOverrides,
+    mcpOverride: p.mcpOverride,
+    contract: r?.contract
+      ? {
+          file: r.contract.source.file,
+          version: r.contract.version,
+          hash: r.contract.source.hash,
+          tools: r.contract.tools.length,
+          enabledTools: r.contract.tools.filter((t) => t.enabled).length,
+        }
+      : null,
     continueFrom: cfg?.continueFrom ?? null,
     continueOptions,
     resolved: r
@@ -367,6 +382,7 @@ export function runListItem(r: RunRecord) {
     error: r.error,
     configId: r.configId,
     configFile: r.configFile,
+    mcpFile: r.settings.contract?.override?.name ?? null,
     createdAt: r.createdAt,
     startAt: r.startAt,
     startedAt: r.startedAt,
@@ -409,5 +425,6 @@ export function retriesOf(r: RunRecord) {
 
 export function runDetail(r: RunRecord, dorun: DorunState | null = null) {
   // Балл прогона — с баллами линий и кейсов: страница берёт балл кейса по линии и индексу элемента.
-  return { ...r, testOperatorLabel: operatorLabel(r), summary: r.status === 'running' || !r.summary ? computeRunMetrics(r) : r.summary, retried: retriesOf(r), score: runScoreDetail(r), dorun };
+  const mcpOverrideSummary = r.settings.contract?.override ? formatOverrideDiff(r.settings.contract.override.diff) : null;
+  return { ...r, testOperatorLabel: operatorLabel(r), mcpOverrideSummary, summary: r.status === 'running' || !r.summary ? computeRunMetrics(r) : r.summary, retried: retriesOf(r), score: runScoreDetail(r), dorun };
 }

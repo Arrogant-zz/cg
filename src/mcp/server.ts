@@ -92,6 +92,11 @@ const invalidRequest = (m: unknown) => ({ jsonrpc: '2.0', id: isPlainObject(m) &
 
 const TYPE_NAMES: Record<string, string> = { string: 'строка', number: 'число', boolean: 'логическое значение' };
 
+export interface McpHooks {
+  onToolsList?: () => void;
+  onToolCall?: (exec: Execution) => void;
+}
+
 export class McpServer {
   sessions = new Map<string, McpSession>();
   /** Последние HTTP-обмены MCP; без привязки к кейсу — initialize, tools/list и вызовы без x-task-id. */
@@ -103,6 +108,7 @@ export class McpServer {
     private bindings: TaskBindings,
     private stand: StandLog,
     private version: string,
+    private hooks: McpHooks = {},
   ) {}
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -226,6 +232,7 @@ export class McpServer {
       case 'tools/list': {
         const c = this.getContract();
         if (!c) return fail(-32603, 'Контракт инструментов не загружен');
+        this.hooks.onToolsList?.();
         // Выключенные инструменты (enabled: false) агенту не предъявляются.
         return ok({ tools: c.tools.filter((t) => t.enabled).map((t) => t.listed) });
       }
@@ -256,6 +263,7 @@ export class McpServer {
           ctx.exec = exec;
           exec.addHttp(ctx.x);
         }
+        this.hooks.onToolCall?.(exec);
         try {
           return ok(await exec.handleToolCall(name, args, taskId!, ctx.exec === exec ? ctx.x.id : null));
         } catch (e: any) {

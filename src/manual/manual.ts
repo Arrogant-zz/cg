@@ -91,6 +91,11 @@ export class ManualManager {
     return this.live.get(id)?.exec;
   }
 
+  /** Есть ли сейчас открытая ручная сессия: прогон с подменённым файлом MCP ждёт её закрытия. */
+  hasActive(): boolean {
+    return this.live.size > 0;
+  }
+
   async http(id: number): Promise<unknown[]> {
     this.get(id);
     const l = this.live.get(id);
@@ -105,6 +110,10 @@ export class ManualManager {
     const agent = reg.agents.get(req.agent);
     if (!agent) throw new HttpError(404, `Агент «${req.agent}» не найден`);
     if (!reg.contract) throw new HttpError(422, 'Контракт инструментов не загружен');
+    const activeMcp = app.runs.activeMcpContract();
+    if (activeMcp?.custom) {
+      throw new HttpError(409, `Идёт прогон #${activeMcp.runId} с подменённым файлом MCP${activeMcp.name ? ` (${activeMcp.name})` : ''}: дождитесь его завершения`);
+    }
     const url = resolveEnvRefs(agent.request.url, app.env.raw);
     if (url.missing.length) throw new HttpError(422, `Не заданы переменные окружения агента: ${url.missing.join(', ')}`);
     const hostErr = checkAllowedHost(url.value, app.env.allowedHosts);
@@ -349,6 +358,7 @@ export class ManualManager {
       l.hold.release();
       this.live.delete(id);
       this.schedule(id, true);
+      setImmediate(() => this.app.runs.tick());
     }
     return rec;
   }

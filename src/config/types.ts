@@ -36,6 +36,22 @@ export interface ToolDef {
   terminal: { when: Record<string, unknown> | null } | null;
 }
 
+export interface McpToolsOverride {
+  /** Имя загруженного файла (basename), для показа в интерфейсе, журнале и сравнении. */
+  name: string;
+  /** Исходный текст JSON-файла. */
+  text: string;
+}
+
+/** Сводка разрешённых отличий подменённого контракта MCP от базового (или между двумя контрактами). */
+export interface McpOverrideDiff {
+  changedTools: { name: string; fields: string[] }[];
+  disabled: string[];
+  enabled: string[];
+  reordered: boolean;
+  identical: boolean;
+}
+
 export interface ContractDef {
   source: Source;
   version: string;

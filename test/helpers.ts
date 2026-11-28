@@ -53,6 +53,7 @@ export async function startStand(extraEnv: Record<string, string> = {}): Promise
     failTimes: extraEnv.FAKE_AGENT_FAIL_TIMES ? Number(extraEnv.FAKE_AGENT_FAIL_TIMES) : null,
     slowOn: extraEnv.FAKE_AGENT_SLOW_ON ?? null,
     slowMs: Number(extraEnv.FAKE_AGENT_SLOW_MS ?? 0),
+    skipToolsList: extraEnv.FAKE_AGENT_SKIP_TOOLS_LIST === '1',
   });
   raw.FAKE_AGENT_URL = agent.url;
   await app.checkHealth();

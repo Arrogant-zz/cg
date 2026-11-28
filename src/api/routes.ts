@@ -1,6 +1,8 @@
 // HTTP API интерфейса и автоматизации (запуск прогона без UI — тоже через этот API или CLI).
+import path from 'node:path';
 import type { App } from '../app.js';
 import { HttpError, Router, sendFile } from '../util/http.js';
+import { isPlainObject } from '../util/core.js';
 import { buildZip } from '../util/zip.js';
 import { compareRuns } from '../results/compare.js';
 import { isExecName, runKey } from '../results/store.js';
@@ -36,15 +38,31 @@ function linesOf(b: Record<string, unknown>): { lines?: number[] } {
   return { lines: [...new Set(v as number[])] };
 }
 
-/** Тестовый оператор при запуске: new — новый, номер — продолжить на операторе этого прогона; без поля — как в файле прогона. */
-function overridesOf(o: { continueFrom?: unknown }): RunOverrides {
-  const c = o.continueFrom;
-  if (c === undefined || c === null || c === '') return {};
-  if (c === 'new') return { continueFrom: 'new' };
-  // Номер — числом или строкой из цифр: Number(true) дал бы прогон №1.
-  const n = typeof c === 'number' ? c : typeof c === 'string' && /^\d+$/.test(c) ? Number(c) : NaN;
-  if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'continueFrom — номер прогона или new');
-  return { continueFrom: n };
+/** Переопределения при запуске/предпросмотре: тестовый оператор (continueFrom) и подменённый файл MCP (mcpTools). */
+function overridesOf(raw: unknown): RunOverrides {
+  if (raw === undefined || raw === null) return {};
+  if (!isPlainObject(raw)) throw new HttpError(400, 'overrides должен быть объектом');
+  const out: RunOverrides = {};
+  const c = raw.continueFrom;
+  if (c !== undefined && c !== null && c !== '') {
+    if (c === 'new') out.continueFrom = 'new';
+    else {
+      // Номер — числом или строкой из цифр: Number(true) дал бы прогон №1.
+      const n = typeof c === 'number' ? c : typeof c === 'string' && /^\d+$/.test(c) ? Number(c) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'continueFrom — номер прогона или new');
+      out.continueFrom = n;
+    }
+  }
+  const m = raw.mcpTools;
+  if (m !== undefined && m !== null) {
+    if (!isPlainObject(m) || typeof m.name !== 'string' || typeof m.text !== 'string') {
+      throw new HttpError(400, 'overrides.mcpTools — объект { name, text } из строк');
+    }
+    const cleanName = path.basename(m.name.trim()).replace(/[\x00-\x1f\x7f]/g, '');
+    if (!cleanName || !m.text.trim()) throw new HttpError(400, 'overrides.mcpTools: нужны непустые строки name и text');
+    out.mcpTools = { name: cleanName, text: m.text };
+  }
+  return out;
 }
 
 export function buildRoutes(app: App): Router {
@@ -66,6 +84,10 @@ export function buildRoutes(app: App): Router {
 
   r.get('/api/run-configs', () => v.runConfigs(app));
   r.get('/api/run-configs/:id/preview', ({ params, query }) => v.preview(app, params.id, overridesOf({ continueFrom: query.get('continueFrom') ?? undefined })));
+  r.post('/api/run-configs/:id/preview', async ({ params, body }) => {
+    const b = await body();
+    return v.preview(app, params.id, overridesOf(b.overrides ?? {}));
+  });
 
   r.get('/api/runs', () => ({
     runs: app.runs.list().map(v.runListItem),
@@ -133,10 +155,17 @@ export function buildRoutes(app: App): Router {
       throw new HttpError(404, 'Файл не найден');
     }
   });
-  r.get('/api/compare', ({ query }) => {
+  r.get('/api/compare', async ({ query }) => {
     const a = app.runs.get(num(query.get('a') ?? ''));
     const b = app.runs.get(num(query.get('b') ?? ''));
-    return compareRuns(a, b);
+    const shaA = a.snapshot.files.find((f) => f.file === 'contracts/tools.json')?.sha256 ?? null;
+    const shaB = b.snapshot.files.find((f) => f.file === 'contracts/tools.json')?.sha256 ?? null;
+    let contracts: { a?: string | null; b?: string | null } | undefined;
+    if (shaA && shaB && shaA !== shaB) {
+      const read = async (id: number) => (await app.store.readRunFile(id, 'snapshot/contracts/tools.json').catch(() => null))?.toString('utf8') ?? null;
+      contracts = { a: await read(a.id), b: await read(b.id) };
+    }
+    return compareRuns(a, b, contracts);
   });
 
   r.get('/api/manual', () => app.manual.list());

@@ -64,7 +64,19 @@ export class App {
     this.runs = new RunManager(this);
     this.manual = new ManualManager(this);
     this.operators = new TestOperators(this.store, this.stand);
-    this.mcp = new McpServer(env, () => this.registry?.contract ?? null, this.bindings, this.stand, VERSION);
+    this.mcp = new McpServer(
+      env,
+      () => this.runs.activeMcpContract()?.contract ?? this.registry?.contract ?? null,
+      this.bindings,
+      this.stand,
+      VERSION,
+      {
+        onToolsList: () => this.runs.noteToolsListed(),
+        onToolCall: (exec) => {
+          if (exec.run) this.runs.noteToolCalled(exec.run.runId);
+        },
+      },
+    );
     this.stand.onAdd((e) => this.publish('stand', 'stand', e));
   }
 
@@ -84,10 +96,10 @@ export class App {
     this.registry = reg;
     const errors = reg.issues.filter((i) => i.severity === 'error').length;
     log.info(`Настройки: ${reg.fileCount} файлов, кейсов ${reg.cases.size}, решений ${reg.solutions.size}, корзин ${reg.baskets.size}, ошибок ${errors}`);
-    // Прогоны работают со снимком контракта, а tools/list агент получает из текущих настроек: расхождение видно в журнале стенда.
+    // Активный прогон работает со снимком контракта (включая tools/list), а новые и стоящие в очереди на базовом контракте — со своими снимками.
     const active = this.runs.list().filter((r) => r.status === 'queued' || r.status === 'running');
     if (prev && active.length && prev.contract?.source.hash !== reg.contract?.source.hash) {
-      this.stand.add('warn', 'config.contract', `Контракт инструментов изменился, пока идут прогоны ${active.map((r) => `#${r.id}`).join(', ')}: вызовы в них обрабатываются по контракту на момент запуска, а tools/list агент получает уже из перечитанных настроек`);
+      this.stand.add('warn', 'config.contract', `Контракт инструментов изменился, пока идут прогоны ${active.map((r) => `#${r.id}`).join(', ')}: они продолжают на контракте своего снимка, а новые прогоны и ручные сессии получат перечитанный контракт`);
     }
     this.publish('config', 'config', { loadedAt: reg.loadedAt, errors });
     void this.checkHealth();

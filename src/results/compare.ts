@@ -4,6 +4,7 @@
 import type { InputGroup } from '../runner/inputs.js';
 import type { ItemRecord, RunRecord } from '../runner/types.js';
 import { stepLabel } from '../runner/operators.js';
+import { diffContractTexts, formatOverrideDiff } from '../config/contract-override.js';
 import { computeRunMetrics } from '../metrics/builtins.js';
 import { caseScoreValue, scoreOf } from '../metrics/score.js';
 import { plural, stableStringify } from '../util/core.js';
@@ -71,30 +72,73 @@ function standLabel(r: RunRecord): string {
   return `ход ${sec('TURN_TIMEOUT_MS')} · вызов MCP ${sec('AGENT_MCP_TIMEOUT_MS')}`;
 }
 
+function contractLabel(r: RunRecord): string {
+  const c = r.settings.contract;
+  return `${c.override ? c.override.name : c.version} @${c.hash}`;
+}
+
+function contractToolsSummary(a: RunRecord, b: RunRecord, contracts?: { a?: string | null; b?: string | null }): string[] | null {
+  if (contracts?.a && contracts?.b) {
+    const d = diffContractTexts(contracts.a, contracts.b);
+    if (d) return d.identical ? ['contracts/tools.json (изменились метаданные или форматирование)'] : formatOverrideDiff(d);
+  }
+  const oa = a.settings.contract.override?.diff ?? null;
+  const ob = b.settings.contract.override?.diff ?? null;
+  if (!oa && ob && !ob.identical) return formatOverrideDiff(ob);
+  if (oa && !ob && !oa.identical) return formatOverrideDiff({ ...oa, disabled: oa.enabled, enabled: oa.disabled });
+  return null;
+}
+
 /**
  * Строки по снимку входных данных. Файл прогона в сравнение не входит: до и после обучения он разный по замыслу,
  * его параметры — лимиты, метрики, модели и оператор — сверяются отдельными строками. Метрики — по определению
  * (встроенный расчёт, версия, параметры): подпись или описание в файле метрик на расчёт не влияют.
  */
-function rowsByInputs(a: RunRecord, b: RunRecord): CompareRow[] {
+function rowsByInputs(a: RunRecord, b: RunRecord, contracts?: { a?: string | null; b?: string | null }): CompareRow[] {
   const row = (key: string, title: string, group: InputGroup, label: (r: RunRecord) => string): CompareRow => {
     const details = differences(a, b, group);
     return { key, title, a: label(a), b: label(b), same: !details.length, ...(details.length ? { details } : {}) };
   };
   const solutions = (r: RunRecord) => `${r.settings.basket.items} ${plural(r.settings.basket.items, 'решение', 'решения', 'решений')}`;
-  return [
+
+  const contractDiffs = differences(a, b, 'contract');
+  const toolsJsonChanged = contractDiffs.includes('contracts/tools.json');
+  const toolsJsonOnlyDiff = contractDiffs.length === 1 && toolsJsonChanged;
+  const toolsSummary = toolsJsonChanged ? contractToolsSummary(a, b, contracts) : null;
+  const contractDetails = toolsSummary
+    ? [...contractDiffs.filter((d) => d !== 'contracts/tools.json'), ...toolsSummary]
+    : contractDiffs;
+  const contractRow: CompareRow = {
+    key: 'contract',
+    title: 'Контракт инструментов',
+    a: contractLabel(a),
+    b: contractLabel(b),
+    same: !contractDiffs.length,
+    ...(contractDetails.length ? { details: contractDetails } : {}),
+  };
+
+  const rows: CompareRow[] = [
     row('basket', 'Корзина', 'basket', (r) => `${r.settings.basket.id} @${r.settings.basket.hash}`),
     row('cases', 'Кейсы и решения', 'cases', solutions),
     row('agent', 'Агент · сборка и модель', 'agent', agentLabel),
     row('models', 'Модели оператора и оценки', 'models', modelsLabel),
     row('prompts', 'Подсказки оператора и судьи', 'prompts', promptsLabel),
     { key: 'metrics', title: 'Определения метрик', a: metricsLabel(a), b: metricsLabel(b), same: metricsKey(a) === metricsKey(b) },
-    row('contract', 'Контракт инструментов', 'contract', (r) => `${r.settings.contract.version} @${r.settings.contract.hash}`),
+    contractRow,
     { key: 'limits', title: 'Лимиты', a: limits(a), b: limits(b), same: limits(a) === limits(b) },
     { key: 'retries', title: 'Повтор на месте', a: retriesLabel(a), b: retriesLabel(b), same: retriesLabel(a) === retriesLabel(b), neutral: true },
     row('stand', 'Настройки стенда', 'stand', standLabel),
     { key: 'operator', title: 'Тестовый оператор', a: operatorLabel(a), b: operatorLabel(b), same: operatorLabel(a) === operatorLabel(b), focus: true },
   ];
+  // A/B-сравнение описаний MCP (решение владельца от 28.11.2026): если различается исключительно contracts/tools.json,
+  // фокус «сравниваем это» переходит на строку контракта, а условия считаются сопоставимыми.
+  const nonNeutral = rows.filter((r) => !r.same && !r.neutral);
+  if (nonNeutral.length === 1 && nonNeutral[0].key === 'contract' && toolsJsonOnlyDiff) {
+    contractRow.focus = true;
+    const opRow = rows.find((r) => r.key === 'operator');
+    if (opRow) delete opRow.focus;
+  }
+  return rows;
 }
 
 function casesHash(r: RunRecord): string {
@@ -126,9 +170,9 @@ function legacyRows(a: RunRecord, b: RunRecord): CompareRow[] {
   ];
 }
 
-export function compareRuns(a: RunRecord, b: RunRecord) {
+export function compareRuns(a: RunRecord, b: RunRecord, contracts?: { a?: string | null; b?: string | null }) {
   const full = hasInputs(a) && hasInputs(b);
-  const rows = full ? rowsByInputs(a, b) : legacyRows(a, b);
+  const rows = full ? rowsByInputs(a, b, contracts) : legacyRows(a, b);
   const differ = rows.filter((r) => !r.same);
   const named = differ.length === 1 ? `Отличается только: ${differ[0].title.toLowerCase()}` : `Отличаются: ${differ.map((d) => d.title.toLowerCase()).join(', ')}`;
   // Без перечня входных данных совпадение коротких меток ничего не доказывает: сопоставимость не подтверждается.
@@ -244,5 +288,13 @@ const label = (i: ItemRecord) => (i.outcome === 'technical' ? 'техничес�
 const failures = (i: ItemRecord) => [...(i.checks ?? []).filter((c) => c.passed === false).map((c) => c.text), ...i.answerFailed];
 
 function brief(r: RunRecord) {
-  return { id: r.id, title: r.title, type: r.type, status: r.status, finishedAt: r.finishedAt, testOperator: operatorLabel(r) };
+  return {
+    id: r.id,
+    title: r.title,
+    type: r.type,
+    status: r.status,
+    finishedAt: r.finishedAt,
+    testOperator: operatorLabel(r),
+    mcpFile: r.settings.contract.override?.name ?? null,
+  };
 }

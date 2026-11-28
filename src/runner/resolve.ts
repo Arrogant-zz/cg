@@ -7,12 +7,15 @@ import type {
   ContractDef,
   Issue,
   Limits,
+  McpOverrideDiff,
+  McpToolsOverride,
   MetricDef,
   ModelDef,
   Registry,
   RunConfigDef,
   SolutionDef,
 } from '../config/types.js';
+import { applyMcpToolsOverride, formatOverrideDiff } from '../config/contract-override.js';
 import { hasEnvRef, resolveEnvRefs } from '../config/loader.js';
 import type { Env } from '../env.js';
 import { checkAllowedHost } from '../agent/client.js';
@@ -49,6 +52,8 @@ export interface ResolvedRun {
   agent: AgentDef;
   /** Контракт инструментов на момент запуска: перечитывание настроек не меняет идущий прогон. Без контракта прогон не запускается. */
   contract: ContractDef | null;
+  /** Сведения о подменённом файле MCP (если передан при запуске); null — базовый contracts/tools.json. */
+  mcpOverride: { name: string; diff: McpOverrideDiff } | null;
   models: { operator: ModelDef | null; judge: ModelDef | null };
   /**
    * Тестовый оператор: новый — стартовые скиллы сборки агента; продолжение — оператор выбранного прогона с текущими скиллами.
@@ -73,11 +78,15 @@ export interface RunPreview {
   /** Входные данные прогона: по этому же перечню проверяются ошибки файлов, собирается снимок и сравниваются прогоны. */
   inputs: RunInputs;
   involvedFiles: string[];
+  /** Сводка подменённого файла MCP для предпросмотра и CLI; null — базовый контракт. */
+  mcpOverride: { name: string; diff: McpOverrideDiff; summary: string[] } | null;
 }
 
 export interface RunOverrides {
   /** Номер прогона, на чьём тестовом операторе продолжить, или new — новый оператор; по умолчанию — continueFrom из файла. */
   continueFrom?: number | 'new';
+  /** Подменённый JSON-файл MCP для этого прогона (без изменения config/). */
+  mcpTools?: McpToolsOverride;
 }
 
 const FINISHED = new Set(['completed', 'stopped']);
@@ -93,7 +102,7 @@ export function resolveRun(
 ): RunPreview {
   const issues: Issue[] = [];
   const cfg = reg.runs.get(runId);
-  const empty: RunPreview = { ok: false, issues, resolved: null, plan: [], planText: [], metrics: [], inputs: { files: [], settings: [] }, involvedFiles: [] };
+  const empty: RunPreview = { ok: false, issues, resolved: null, plan: [], planText: [], metrics: [], inputs: { files: [], settings: [] }, involvedFiles: [], mcpOverride: null };
   if (!cfg) {
     issues.push({ severity: 'error', file: `runs/${runId}.yaml`, reason: `Настройка прогона «${runId}» не найдена или не загрузилась`, action: 'Проверьте файл в runs/' });
     return empty;
@@ -101,6 +110,18 @@ export function resolveRun(
   const err = (file: string, reason: string, field?: string, action?: string) => issues.push({ severity: 'error', file, reason, field, action });
   const warn = (file: string, reason: string, field?: string) => issues.push({ severity: 'warning', file, reason, field });
   if (!reg.contract) err('contracts/tools.json', 'Контракт инструментов не загружен — агенту нечего отдать как MCP-сервер');
+
+  // Подмена файла MCP для конкретного прогона: сверка с базовым contracts/tools.json, не меняя config/.
+  let contract = reg.contract;
+  let mcpOverride: { name: string; diff: McpOverrideDiff } | null = null;
+  if (overrides.mcpTools && reg.contract) {
+    const applied = applyMcpToolsOverride(reg.contract, overrides.mcpTools);
+    issues.push(...applied.issues);
+    if (applied.contract && applied.diff) {
+      contract = applied.contract;
+      mcpOverride = { name: overrides.mcpTools.name, diff: applied.diff };
+    }
+  }
 
   const basket = reg.baskets.get(cfg.basket) ?? null;
   const agent = reg.agents.get(cfg.agent) ?? null;
@@ -158,7 +179,7 @@ export function resolveRun(
       if (plan.some((s) => s.kind === 'curator') && !agent.commands.curator.trim()) err(agent.source.file, 'Подключение не поддерживает /skill-curator, а корзина его запускает', 'commands.curator');
     }
     if (!agent.commands.reset.trim()) err(agent.source.file, '/reset обязателен перед каждым кейсом, а команда не задана', 'commands.reset');
-    if (agent.mcp.contract !== reg.contract?.source.file) err(agent.source.file, `Подключение ожидает контракт ${agent.mcp.contract}, загружен ${reg.contract?.source.file ?? '—'}`, 'mcp.contract');
+    if (agent.mcp.contract !== contract?.source.file) err(agent.source.file, `Подключение ожидает контракт ${agent.mcp.contract}, загружен ${contract?.source.file ?? '—'}`, 'mcp.contract');
     if (cfg.repetitions > agent.sessions.max) warn(cfg.source.file, `Повторений ${cfg.repetitions}, а агент выдерживает ${agent.sessions.max} сессии: часть пойдёт по очереди`, 'repetitions');
   }
 
@@ -205,16 +226,40 @@ export function resolveRun(
   const availability = metrics.map((m) => availabilityOf(m, { basket, agent, models }));
 
   // Кейсы и решения корзины.
+  const disabledByOverride = mcpOverride ? new Set(mcpOverride.diff.disabled) : null;
+  const warnedCases = new Set<string>();
   for (const it of items) {
     if (it.kind !== 'solution') continue;
     if (!it.solution) continue;
     if (!it.caseDef) continue;
     if (!it.caseDef.reference.criteria.length && cfg.models.judge) warn(it.caseDef.source.file, 'У кейса нет критериев ответа — LLM-оценка пропускается', 'reference.criteria');
+    if (disabledByOverride?.size && !warnedCases.has(it.caseDef.id)) {
+      warnedCases.add(it.caseDef.id);
+      const c = it.caseDef;
+      const seenTools = new Set<string>();
+      for (const a of c.reference.required) {
+        for (const t of [a.tool, a.before].filter((x): x is string => !!x)) {
+          if (disabledByOverride.has(t) && !seenTools.has(`req:${t}`)) {
+            seenTools.add(`req:${t}`);
+            warn(mcpOverride!.name, `Кейс «${c.id}»: выключенный инструмент «${t}» требуется в reference.actions.required — агент не сможет его вызвать`, 'reference.actions.required');
+          }
+        }
+      }
+      if (c.reference.final && disabledByOverride.has(c.reference.final)) {
+        warn(mcpOverride!.name, `Кейс «${c.id}»: выключенный инструмент «${c.reference.final}» указан в reference.actions.final — агент не сможет его вызвать`, 'reference.actions.final');
+      }
+      for (const t of c.reference.tools ?? []) {
+        if (disabledByOverride.has(t.tool) && !seenTools.has(`ref:${t.tool}`)) {
+          seenTools.add(`ref:${t.tool}`);
+          warn(mcpOverride!.name, `Кейс «${c.id}»: выключенный инструмент «${t.tool}» входит в эталон F1 (reference.tools) — он всегда будет пропущенным (FN)`, 'reference.tools');
+        }
+      }
+    }
   }
 
   // Ошибки самих файлов, участвующих в прогоне, — по тому же перечню, что снимок и сравнение: стартовый шаблон,
   // заглушки по умолчанию и их файлы ответов тоже останавливают запуск (замечание ревью от 28.10.2026).
-  const inputs = runInputs({ config: cfg, basket, items, agent, contract: reg.contract, models, metrics }, env);
+  const inputs = runInputs({ config: cfg, basket, items, agent, contract, models, metrics }, env);
   const files = new Set(inputs.files.map((f) => f.file));
   for (const i of reg.issues) if (files.has(i.file) && !issues.some((x) => x.file === i.file && x.reason === i.reason && x.field === i.field)) issues.push(i);
 
@@ -226,7 +271,8 @@ export function resolveRun(
           basket,
           items,
           agent,
-          contract: reg.contract,
+          contract,
+          mcpOverride,
           models,
           operator,
           metrics,
@@ -236,7 +282,8 @@ export function resolveRun(
           startAt: cfg.startAt,
         }
       : null;
-  return { ok, issues, resolved, plan, planText: basket ? describePlan(basket, plan) : [], metrics: availability, inputs, involvedFiles: [...files].sort() };
+  const mcpOverrideView = mcpOverride ? { name: mcpOverride.name, diff: mcpOverride.diff, summary: formatOverrideDiff(mcpOverride.diff) } : null;
+  return { ok, issues, resolved, plan, planText: basket ? describePlan(basket, plan) : [], metrics: availability, inputs, involvedFiles: [...files].sort(), mcpOverride: mcpOverrideView };
 }
 
 function availabilityOf(

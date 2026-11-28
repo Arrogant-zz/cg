@@ -20,6 +20,8 @@ export interface FakeAgentOptions {
   /** Регулярное выражение и задержка: долгий ход, как у модели, которая думает минутами. Очередь отправителя в это время занята, как у шлюза AEFClaw. */
   slowOn?: string | null;
   slowMs?: number;
+  /** Не запрашивать tools/list при init(): имитация клиента с глобальным кэшем для тестов предупреждения. */
+  skipToolsList?: boolean;
 }
 
 export async function startFakeAgent(o: FakeAgentOptions): Promise<{ server: http.Server; port: number; url: string }> {
@@ -29,7 +31,7 @@ export async function startFakeAgent(o: FakeAgentOptions): Promise<{ server: htt
   const get = (sender: string) => {
     let a = agents.get(sender);
     if (!a) {
-      a = new FakeAgent(new Workspace(path.join(o.workspaces, sender.replace(/[^\w.-]/g, '_')), o.buildSkills), new McpClient(o.mcpUrl, o.mcpTimeoutMs ?? 900_000));
+      a = new FakeAgent(new Workspace(path.join(o.workspaces, sender.replace(/[^\w.-]/g, '_')), o.buildSkills), new McpClient(o.mcpUrl, o.mcpTimeoutMs ?? 900_000, !!o.skipToolsList));
       agents.set(sender, a);
     }
     return a;

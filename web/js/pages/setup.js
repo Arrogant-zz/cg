@@ -51,6 +51,28 @@ function remindersLimit(r) {
   return html` · <span class="tip" title="Кейс завершается, когда агент оставил без единого вызова инструмента столько напоминаний стенда подряд">${n} ${plural(n, 'напоминание', 'напоминания', 'напоминаний')} без действий</span>`;
 }
 
+function mcpRow(p, ctx) {
+  const file = ctx.state.mcpTools ?? null;
+  const ov = p.mcpOverride ?? null;
+  const c = p.contract ?? null;
+  const baseInfo = c ? `${c.file} · ${c.enabledTools} из ${c.tools} инструментов` : 'contracts/tools.json';
+  const picker = html`<label class="btn" style="cursor: pointer"><input type="file" accept=".json,application/json" data-change="mcpFile" style="display: none">${icon('file')}${file ? 'Выбрать другой файл…' : 'Подложить файл MCP…'}</label>`;
+  if (!file) {
+    return html`<span class="col" style="gap: 6px">
+<span class="row" style="gap: 10px; align-items: center; flex-wrap: wrap"><span class="m5">Базовый</span><span class="cap mono">${baseInfo}</span>${picker}</span>
+<span class="cap">Можно подложить свой JSON-файл с описаниями инструментов на этот прогон — каталог config/ не меняется</span>
+</span>`;
+  }
+  const summary = ov?.summary?.length
+    ? html`<ul class="col cap" style="gap: 4px; padding-left: 18px; list-style: disc; overflow-wrap: anywhere">${ov.summary.map((s) => html`<li>${s}</li>`)}</ul>`
+    : html`<span class="cap">Файл не прошёл проверку — см. ошибки выше</span>`;
+  return html`<span class="col" style="gap: 8px">
+<span class="row" style="gap: 10px; align-items: center; flex-wrap: wrap"><span class="pill live">${icon('file')}<span class="mono">${file.name}</span></span>${picker}<button class="btn ghost" type="button" data-action="clearMcp">Сбросить на базовый</button></span>
+${summary}
+<span class="cap">Итоговый контракт сохранится в снимке прогона (snapshot/contracts/tools.json) и будет отдаваться агенту в tools/list на время этого прогона</span>
+</span>`;
+}
+
 function whatRuns(p, ctx) {
   const r = p.resolved;
   if (!r) return '';
@@ -58,6 +80,7 @@ function whatRuns(p, ctx) {
 <div class="sec-h" style="padding-bottom: 12px"><h2 class="h2" id="what-h">Что будет запущено</h2><span class="cap">Тип прогона берётся из корзины</span></div>
 <div class="cfg"><span class="t3">Корзина</span><span class="col" style="gap: 6px"><span class="row"><a class="m5" href="/baskets/${r.basket.id}">${r.basket.title}</a>${typeBadge(r.basket.type)}</span><span class="cap mono">${r.basket.file} · ${r.basket.items} ${plural(r.basket.items, 'решение', 'решения', 'решений')} из ${r.basket.cases} ${plural(r.basket.cases, 'кейса', 'кейсов', 'кейсов')}</span></span></div>
 <div class="cfg"><span class="t3">Агент</span><span class="col" style="gap: 6px"><span class="m5">${r.agent.title}</span><span class="cap">REST · <span class="mono">${r.agent.file}</span> · ${[r.agent.commands.reset, r.basket.type === 'training' ? r.agent.commands.capture.split(' ')[0] : null, r.basket.type === 'training' ? r.agent.commands.curator : null].filter(Boolean).join(', ')} · сборка ${r.agent.build ?? 'не указана'} · модель ${r.agent.model ?? 'не указана'}</span><span class="cap">Модель и стартовые скиллы задаёт сборка агента: ClawGym их не переключает</span></span></div>
+<div class="cfg"><span class="t3">Контракт MCP</span>${mcpRow(p, ctx)}</div>
 <div class="cfg"><span class="t3">Модель оператора</span><span class="col" style="gap: 6px"><span class="m5">${r.operator?.title ?? '—'}</span><span class="cap">LLM-оператор ведёт диалог по инструкции решения${r.operator ? ` · ${r.operator.provider}` : ''}</span></span></div>
 <div class="cfg"><span class="t3">Модель оценки</span><span class="col" style="gap: 6px"><span class="m5">${r.judge?.title ?? 'не выбрана'}</span><span class="cap">${r.judge ? 'Отдельный вызов после завершения кейса; оценку агент не видит' : 'Без модели оценки смысл ответа останется «не оценён»'}</span></span></div>
 <div class="cfg"><span class="t3">Тестовый оператор</span>${operatorRow(p, ctx)}</div>
@@ -73,7 +96,12 @@ export async function render(ctx) {
   const sel = ctx.query.get('config') && configs.some((c) => c.id === ctx.query.get('config')) ? ctx.query.get('config') : ctx.state.sel ?? configs[0].id;
   ctx.state.sel = sel;
   const cont = ctx.query.get('continue');
-  const p = await get(`/api/run-configs/${encodeURIComponent(sel)}/preview${cont ? `?continueFrom=${encodeURIComponent(cont)}` : ''}`);
+  const mcpTools = ctx.state.mcpTools ?? null;
+  const p = mcpTools
+    ? await post(`/api/run-configs/${encodeURIComponent(sel)}/preview`, {
+        overrides: { ...(cont ? { continueFrom: cont } : {}), mcpTools },
+      })
+    : await get(`/api/run-configs/${encodeURIComponent(sel)}/preview${cont ? `?continueFrom=${encodeURIComponent(cont)}` : ''}`);
   const training = p.resolved?.basket.type === 'training';
   const ahead = p.queueAhead.length;
   return html`<div class="col" style="gap: 14px">
@@ -136,6 +164,17 @@ export const actions = {
     ctx.query = q;
     return ctx.rerender();
   },
+  async mcpFile(el, ctx) {
+    const f = el.files?.[0];
+    if (!f) return;
+    const text = await f.text();
+    ctx.state.mcpTools = { name: f.name, text };
+    return ctx.rerender();
+  },
+  clearMcp(el, ctx) {
+    ctx.state.mcpTools = null;
+    return ctx.rerender();
+  },
   async reload(el, ctx) {
     const r = await post('/api/config/reload');
     const errors = r.issues.filter((i) => i.severity === 'error').length;
@@ -144,7 +183,11 @@ export const actions = {
   },
   async start(el, ctx) {
     const cont = ctx.query.get('continue');
-    const run = await post('/api/runs', { config: ctx.state.sel, overrides: cont ? { continueFrom: cont } : {} });
+    const overrides = {};
+    if (cont) overrides.continueFrom = cont;
+    if (ctx.state.mcpTools) overrides.mcpTools = ctx.state.mcpTools;
+    const run = await post('/api/runs', { config: ctx.state.sel, overrides });
+    ctx.state.mcpTools = null;
     toast(`Прогон #${run.id} поставлен в очередь`);
     ctx.navigate(`/runs/${run.id}`);
   },

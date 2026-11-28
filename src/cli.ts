@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // CLI: проверка настроек и запуск прогона без интерфейса (plan.md, этап 2).
 //   clawgym validate
-//   clawgym preview <run-config> [--continue <номер прогона> | --continue new]
-//   clawgym run <run-config> [--continue <номер прогона> | --continue new]
+//   clawgym preview <run-config> [--continue <номер прогона> | --continue new] [--tools <путь к JSON MCP>]
+//   clawgym run <run-config> [--continue <номер прогона> | --continue new] [--tools <путь к JSON MCP>]
 //   clawgym import-tools (--url <MCP оркестратора> | --file <ответ tools/list>) [--header "Имя: значение"]... [--check]
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -26,6 +26,25 @@ function continueArg(): RunOverrides {
   const n = Number(v);
   if (!Number.isInteger(n) || n < 1) throw new Error('--continue: номер прогона или new');
   return { continueFrom: n };
+}
+
+/** --tools <путь> — подменённый JSON-файл MCP для этого прогона. */
+async function toolsArg(): Promise<RunOverrides> {
+  const i = process.argv.indexOf('--tools');
+  if (i < 0) return {};
+  const p = process.argv[i + 1];
+  if (!p || p.startsWith('--')) throw new Error('--tools: укажите путь к JSON-файлу MCP');
+  let text: string;
+  try {
+    text = await fsp.readFile(path.resolve(p), 'utf8');
+  } catch (e: any) {
+    throw new Error(`Не удалось прочитать файл --tools «${p}»: ${e?.message ?? e}`);
+  }
+  return { mcpTools: { name: path.basename(p), text } };
+}
+
+async function runOverrides(): Promise<RunOverrides> {
+  return { ...continueArg(), ...(await toolsArg()) };
 }
 
 function printIssues(issues: Issue[]) {
@@ -98,8 +117,12 @@ async function main() {
     const runs = await store.loadRuns(skipped);
     // История операторов — по их журналу, как в работающем ClawGym; предпросмотр в var/ ничего не пишет.
     const operators = operatorsFromRecords(runs, await store.loadSessions(skipped), await store.loadOperators(skipped));
-    const p = resolveRun(reg, env, target, continueArg(), runs, operators);
+    const p = resolveRun(reg, env, target, await runOverrides(), runs, operators);
     printIssues(p.issues);
+    if (p.mcpOverride) {
+      console.log(`\nФайл MCP: ${p.mcpOverride.name}`);
+      for (const s of p.mcpOverride.summary) console.log(`  · ${s}`);
+    }
     console.log('\nПлан команд:');
     for (const s of p.plan) console.log(s.kind === 'case' ? `  /reset → кейс ${s.pos} (${s.solution})${s.capture ? ' → /case-capture' : ''}` : `  /skill-curator ${s.pass}${s.reason === 'final' ? ' (финальный)' : ''}`);
     for (const t of p.planText) console.log(`  · ${t}`);
@@ -109,11 +132,20 @@ async function main() {
     process.exit(p.ok ? 0 : 1);
   }
   if (cmd === 'run' && target) {
+    const overrides = await runOverrides();
     const app = new App(env);
     await app.init();
     await app.listen();
-    const run = await app.runs.create(target, continueArg());
-    console.log(`Прогон #${run.id} поставлен в очередь`);
+    let run;
+    try {
+      run = await app.runs.create(target, overrides);
+    } catch (e: any) {
+      if (Array.isArray(e?.details)) printIssues(e.details as Issue[]);
+      console.error(e?.message ?? e);
+      await app.close();
+      process.exit(1);
+    }
+    console.log(`Прогон #${run.id} поставлен в очередь${run.settings.contract.override ? ` (файл MCP: ${run.settings.contract.override.name})` : ''}`);
     await new Promise<void>((resolve) => {
       const t = setInterval(() => {
         const r = app.runs.get(run.id);
@@ -136,7 +168,7 @@ async function main() {
     process.exit(r.status === 'completed' ? 0 : 1);
   }
   if (cmd === 'import-tools') process.exit(await importTools(env.configDir));
-  console.log('Использование: clawgym validate | preview <run-config> | run <run-config> [--continue N|new] | import-tools (--url U | --file F) [--header H] [--check]');
+  console.log('Использование: clawgym validate | preview <run-config> [--continue N|new] [--tools <путь>] | run <run-config> [--continue N|new] [--tools <путь>] | import-tools (--url U | --file F) [--header H] [--check]');
   process.exit(2);
 }
 
