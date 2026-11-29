@@ -555,27 +555,19 @@ function loadBasket(c: Collector, p: Parsed): BasketDef | null {
     else c.error(p.rel, 'Элемент корзины должен ссылаться на решение (solution) или быть шагом curator', { field, line: lineOf(p, ['items', i]) });
   });
   const cur = d.curator;
+  const hasCurator = cur !== undefined;
   const curator = {
     enabled: cur ? cur.enabled !== false : false,
     every: cur?.every ?? 0,
     final: cur?.final ?? false,
     resetBefore: cur?.resetBefore !== false,
   };
-  if (d.type === 'checking') {
-    if (cur && curator.enabled && (curator.every > 0 || curator.final)) {
-      c.error(p.rel, 'В проверяющей корзине /skill-curator не запускается', { field: 'curator', line: lineOf(p, ['curator']), action: 'Уберите блок curator или смените тип корзины на training' });
-    }
-    items.forEach((it) => {
-      if (it.kind === 'curator') c.error(p.rel, 'Шаг curator недопустим в проверяющей корзине', { field: `items[${it.index}]`, line: lineOf(p, ['items', it.index]) });
-    });
-    curator.enabled = false;
-  }
-  if (d.type === 'training' && d.checking) c.warn(p.rel, 'Блок checking действует только в проверяющей корзине', { field: 'checking' });
   return {
     id: d.id,
     title: d.title,
-    type: d.type,
+    type: d.type ?? null,
     description: d.description ?? '',
+    hasCurator,
     curator,
     checking: { confirmations: d.checking?.confirmations ?? 'approve' },
     items,
@@ -731,6 +723,9 @@ function loadRun(c: Collector, p: Parsed): RunConfigDef | null {
     id: d.id,
     title: d.title ?? d.id,
     basket: d.basket,
+    type: d.type ?? null,
+    curator: d.curator ? { ...(d.curator.enabled !== undefined ? { enabled: d.curator.enabled } : {}), ...(d.curator.every !== undefined ? { every: d.curator.every } : {}), ...(d.curator.final !== undefined ? { final: d.curator.final } : {}), ...(d.curator.resetBefore !== undefined ? { resetBefore: d.curator.resetBefore } : {}) } : null,
+    checking: d.checking ? { ...(d.checking.confirmations !== undefined ? { confirmations: d.checking.confirmations } : {}) } : null,
     agent: d.agent,
     models: { operator: d.models.operator ?? null, judge: d.models.judge ?? null },
     continueFrom: d.continueFrom ?? null,
@@ -739,6 +734,7 @@ function loadRun(c: Collector, p: Parsed): RunConfigDef | null {
     repetitions: d.repetitions ?? 1,
     retries: d.retries ?? DEFAULT_RETRIES,
     startAt: d.startAt ?? null,
+    origin: 'config',
     source: src(p),
   };
 }

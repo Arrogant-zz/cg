@@ -14,7 +14,7 @@ import { LlmJudge } from '../judge/judge.js';
 import { ANSWER_JUDGE_PROMPT_VERSION, JUDGE_PROMPT_VERSION, OPERATOR_CHECK_PROMPT_VERSION, OPERATOR_PROMPT_VERSION } from '../operator/prompts.js';
 import { itemScores, scoringOf } from '../metrics/scoring.js';
 import { createProvider } from '../llm/provider.js';
-import { resolveRun, type ResolvedItem, type ResolvedRun, type RunOverrides } from './resolve.js';
+import { resolveRun, resolveRunInput, type ResolvedItem, type ResolvedRun, type RunOverrides, type RunPreview, type RunSpecInput } from './resolve.js';
 import { runStep, stepLabel, stepsAfter, type OperatorHold } from './operators.js';
 import {
   NOTE,
@@ -106,7 +106,8 @@ export class RunManager {
   constructor(private app: App) {}
 
   async init(): Promise<void> {
-    for (const r of await this.app.store.loadRuns((file, reason) => this.app.stand.add('warn', 'store.skipped', `Прогон из ${file} не загружен: ${reason}`))) {
+    const loaded = (await this.app.store.loadRuns((file, reason) => this.app.stand.add('warn', 'store.skipped', `Прогон из ${file} не загружен: ${reason}`))).sort((a, b) => a.id - b.id);
+    for (const r of loaded) {
       if (r.status === 'running' || r.status === 'queued') await this.recover(r);
       this.runs.set(r.id, r);
     }
@@ -118,6 +119,7 @@ export class RunManager {
    * Прогон шёл или ждал в очереди, когда ClawGym перезапустили. Запись приводится к виду, с которого его можно дозапустить:
    * прерванная позиция — технический сбой с причиной, не начатые — «Не начат», идущий проход curator — сбой.
    * Дозапуск, который не успел начаться, снимается, и прогон возвращается к прежнему статусу.
+   * Зависимый прогон в очереди, чей исходный прогон не завершился из-за перезапуска, снимается с очереди со статусом stopped.
    */
   private async recover(r: RunRecord): Promise<void> {
     const job = r.reruns.find((x) => x.status === 'queued' || x.status === 'running') ?? null;
@@ -128,6 +130,20 @@ export class RunManager {
       job.finishedAt = nowIso();
       await this.app.store.saveRun(r);
       return;
+    }
+    if (r.status === 'queued' && r.settings.testOperator.mode === 'continue') {
+      const src = this.runs.get(r.settings.testOperator.run);
+      if (src && (src.status === 'failed' || src.status === 'stopped')) {
+        r.status = 'stopped';
+        r.error = `Снят с очереди: исходный прогон #${src.id} ${src.status === 'failed' ? 'упал' : 'остановлен'} при перезапуске ClawGym`;
+        r.finishedAt = nowIso();
+        for (const l of r.lines) {
+          l.status = 'stopped';
+          for (const i of l.items) if (i.status === 'pending') i.status = 'not_started';
+        }
+        await this.app.store.saveRun(r);
+        return;
+      }
     }
     const wasRunning = r.status === 'running';
     r.status = 'failed';
@@ -217,18 +233,31 @@ export class RunManager {
     return this.live.get(runId)?.execs.get(name);
   }
 
-  /** Запуск: проверка настроек, снимок, постановка в очередь (RUN-01, RUN-02). */
+  /** Запуск по файлу настройки в config/runs/: проверка, снимок, постановка в очередь (RUN-01, RUN-02). */
   async create(configId: string, overrides: RunOverrides = {}): Promise<RunRecord> {
     const app = this.app;
     const preview = resolveRun(app.registry, app.env, configId, overrides, this.list(), app.operators);
+    return this.createFromPreview(preview, overrides);
+  }
+
+  /** Запуск по прямой спецификации из интерфейса или API без файла в config/runs/ (решение владельца от 29.11.2026). */
+  async createSpec(spec: RunSpecInput, overrides: RunOverrides = {}): Promise<RunRecord> {
+    const app = this.app;
+    const preview = resolveRunInput(app.registry, app.env, spec, overrides, this.list(), app.operators);
+    return this.createFromPreview(preview, overrides);
+  }
+
+  private async createFromPreview(preview: RunPreview, overrides: RunOverrides): Promise<RunRecord> {
+    const app = this.app;
     if (!preview.ok || !preview.resolved) {
       throw new HttpError(422, 'Прогон не запустится: ошибка в настройках. Агенту не отправлено ни одного запроса', preview.issues.filter((i) => i.severity === 'error'));
     }
     const r = preview.resolved;
-    // Один диалог на оператора. Резерв — до первого await: из двух одновременных запусков на одном операторе второй получает 409,
-    // а не идёт параллельно. Ручная сессия держит оператора так же (замечание ревью от 28.10.2026).
+    const isUi = r.config.origin === 'ui';
+    // Один диалог на оператора. Резерв — до первого await: ручная сессия на том же операторе получает 409,
+    // а очередь последовательных прогонов на одном операторе разрешена (прогоны идут строго по одному).
     const op = r.operator;
-    const hold = app.operators.reserve(op.mode === 'continue' ? op.lines.map((l) => l.senderId) : [], 'run', 'запускаемым прогоном');
+    const hold = app.operators.reserve(op.mode === 'continue' ? op.lines.map((l) => l.senderId) : [], 'run', 'запускаемым прогоном', { allowRunQueue: true });
     let queued = false;
     try {
       const id = await app.store.nextNumber('run');
@@ -251,15 +280,22 @@ export class RunManager {
       }
 
       const lines: LineRecord[] = [];
-      for (let li = 1; li <= r.repetitions; li++) lines.push(this.newLine(li, r));
+      for (let li = 1; li <= r.repetitions; li++) {
+        const line = this.newLine(li, id, r);
+        // Новый оператор получает x-a2a-sender-id и резерв сразу при постановке в очередь,
+        // чтобы следующий прогон мог продолжить его, не дожидаясь старта линии.
+        if (op.mode === 'new' && line.senderId) hold.add(line.senderId);
+        lines.push(line);
+      }
       const run: RunRecord = {
         id,
         key: runKey(id),
-        configId: r.config.id,
-        configFile: r.config.source.file,
+        origin: isUi ? 'ui' : 'config',
+        configId: isUi ? '' : r.config.id,
+        configFile: isUi ? '' : r.config.source.file,
         configHash: r.config.source.hash,
         title: r.config.title,
-        type: r.basket.type,
+        type: r.mode.type,
         status: 'queued',
         error: null,
         createdAt,
@@ -268,7 +304,7 @@ export class RunManager {
         finishedAt: null,
         overrides: savedOverrides,
         settings: {
-          basket: { id: r.basket.id, title: r.basket.title, file: r.basket.source.file, hash: r.basket.source.hash, type: r.basket.type, curator: r.basket.curator, checking: r.basket.checking, items: r.items.filter((i) => i.kind === 'solution').length },
+          basket: { id: r.basket.id, title: r.basket.title, file: r.basket.source.file, hash: r.basket.source.hash, type: r.mode.type, curator: r.mode.curator, checking: r.mode.checking, items: r.items.filter((i) => i.kind === 'solution').length },
           agent: { id: r.agent.id, title: r.agent.title, file: r.agent.source.file, hash: r.agent.source.hash, build: r.agent.build, model: r.agent.model, learningKit: r.agent.learningKit },
           testOperator: op.mode === 'continue' ? { mode: 'continue', run: op.source.id, title: op.source.title, type: op.source.type, configId: op.source.configId } : { mode: 'new' },
           operator: r.models.operator ? { id: r.models.operator.id, title: r.models.operator.title, provider: r.models.operator.provider, model: r.models.operator.model, file: r.models.operator.source.file, hash: r.models.operator.source.hash } : null,
@@ -312,7 +348,7 @@ export class RunManager {
       queued = true;
       await app.store.saveRun(run);
       this.publish(run);
-      log.info(`Прогон #${id} (${r.config.id}) поставлен в очередь`);
+      log.info(`Прогон #${id} (${isUi ? `ui:${r.basket.id}` : r.config.id}) поставлен в очередь`);
       setImmediate(() => this.tick());
       return run;
     } finally {
@@ -321,13 +357,14 @@ export class RunManager {
     }
   }
 
-  private newLine(index: number, r: ResolvedRun): LineRecord {
+  private newLine(index: number, runId: number, r: ResolvedRun): LineRecord {
     const items: ItemRecord[] = r.items.map((i) => this.newItem(i));
-    // Продолжение: оператор и его история известны сразу; новый оператор получает x-a2a-sender-id при старте линии.
+    // Продолжение: оператор известен сразу; новый оператор тоже получает x-a2a-sender-id сразу при постановке в очередь.
     const cont = r.operator.mode === 'continue' ? r.operator.lines[index - 1] : null;
+    const senderId = cont?.senderId ?? `${this.app.env.senderPrefix}${r.basket.id}-r${runId}-${index}-${randomHex(3)}`;
     return {
       index,
-      senderId: cont?.senderId ?? '',
+      senderId,
       history: cont?.history ?? [],
       status: 'queued',
       startedAt: null,
@@ -395,12 +432,17 @@ export class RunManager {
       run.status = 'stopped';
       run.error = 'Убран из очереди до старта';
       run.finishedAt = nowIso();
-      for (const l of run.lines) l.status = 'stopped';
+      for (const l of run.lines) {
+        l.status = 'stopped';
+        for (const i of l.items) if (i.status === 'pending') i.status = 'not_started';
+      }
       live?.abort.abort(new Error('Прогон остановлен'));
       live?.hold.release();
       this.live.delete(id);
+      const cancelled = this.detachDependents(id, `исходный прогон #${id} убран из очереди`);
       await this.app.store.saveRun(run);
       this.publish(run);
+      await this.saveCancelled(cancelled);
       setImmediate(() => this.tick());
       return run;
     }
@@ -475,6 +517,68 @@ export class RunManager {
     }
   }
 
+  /** Есть ли ещё не завершившийся исходный или более ранний прогон в очереди/работе на том же тестовом операторе. */
+  private hasPendingPredecessor(run: RunRecord): boolean {
+    if (run.settings.testOperator.mode === 'continue') {
+      const src = this.runs.get(run.settings.testOperator.run);
+      if (src && (src.status === 'queued' || src.status === 'running')) return true;
+    }
+    const senders = new Set(run.lines.map((l) => l.senderId).filter(Boolean));
+    if (!senders.size) return false;
+    for (const other of this.runs.values()) {
+      if (other.id >= run.id) continue;
+      if (other.status !== 'queued' && other.status !== 'running') continue;
+      if (other.lines.some((l) => l.senderId && senders.has(l.senderId))) return true;
+    }
+    return false;
+  }
+
+  /** Рекурсивно и синхронно снимает с очереди все ожидающие прогоны, продолжающие оператора sourceId. */
+  private detachDependents(sourceId: number, reason: string): RunRecord[] {
+    const cancelled: RunRecord[] = [];
+    const queue: { id: number; reason: string }[] = [{ id: sourceId, reason }];
+    const visited = new Set<number>([sourceId]);
+    while (queue.length) {
+      const cur = queue.shift()!;
+      const children = [...this.runs.values()]
+        .filter(
+          (r) =>
+            !visited.has(r.id) &&
+            r.status === 'queued' &&
+            r.settings.testOperator.mode === 'continue' &&
+            r.settings.testOperator.run === cur.id &&
+            !this.live.get(r.id)?.started &&
+            !this.live.get(r.id)?.job,
+        )
+        .sort((a, b) => a.id - b.id);
+      for (const child of children) {
+        visited.add(child.id);
+        const live = this.live.get(child.id);
+        child.status = 'stopped';
+        child.error = `Снят с очереди: ${cur.reason}`;
+        child.finishedAt = nowIso();
+        for (const l of child.lines) {
+          l.status = 'stopped';
+          for (const i of l.items) if (i.status === 'pending') i.status = 'not_started';
+        }
+        live?.abort.abort(new Error(child.error));
+        live?.hold.release();
+        this.live.delete(child.id);
+        cancelled.push(child);
+        log.info(`Прогон #${child.id} снят с очереди: ${cur.reason}`);
+        queue.push({ id: child.id, reason: `исходный прогон #${child.id} снят с очереди` });
+      }
+    }
+    return cancelled;
+  }
+
+  private async saveCancelled(list: RunRecord[]): Promise<void> {
+    for (const r of list) {
+      await this.app.store.saveRun(r);
+      this.publish(r);
+    }
+  }
+
   tick(): void {
     // Глобально выполняется не больше одного прогона в моменте (решение владельца от 28.11.2026):
     // остальные ждут в очереди по порядку номеров.
@@ -484,6 +588,8 @@ export class RunManager {
       const live = this.live.get(run.id);
       if (!live || live.started) continue;
       if (run.startAt && Date.parse(run.startAt) > Date.now()) continue;
+      // Зависимый прогон никогда не обгоняет исходный (в том числе если у исходного задан startAt в будущем).
+      if (!live.job && this.hasPendingPredecessor(run)) continue;
       // Прогон с подменённым MCP-файлом ждёт закрытия активных ручных сессий, не перебивая их tools/list и сохраняя порядок очереди.
       if (live.customMcp && this.app.manual.hasActive()) return;
       live.started = true;
@@ -493,7 +599,9 @@ export class RunManager {
         run.error = errorMessage(e);
         run.finishedAt = nowIso();
         if (live.job) Object.assign(live.job.rerun, { status: 'failed', error: run.error, finishedAt: run.finishedAt });
+        const cancelled = !live.job ? this.detachDependents(run.id, `исходный прогон #${run.id} упал`) : [];
         this.scheduleSave(run, true);
+        if (cancelled.length) void this.saveCancelled(cancelled);
       });
       return;
     }
@@ -501,6 +609,7 @@ export class RunManager {
 
   private async execute(run: RunRecord, live: Live): Promise<void> {
     const job = live.job ?? null;
+    let cancelled: RunRecord[] = [];
     try {
       if (job) Object.assign(job.rerun, { status: 'running', startedAt: nowIso() });
       if (job?.rerun.kind === 'reevaluate') await this.reevaluateJob(run, live, job);
@@ -513,16 +622,19 @@ export class RunManager {
       } else this.finish(run, job, aborted);
     } finally {
       // Линии закончились: привязки x-task-id, резерв операторов и живая запись снимаются тем же шагом, что итоговый статус, —
-      // и тогда, когда упали метрики. Иначе завершённый прогон ещё миг нельзя удалить или дозапустить, его операторы заняты,
-      // а поздние вызовы агента попадают в законченные кейсы. Запись run.json — после: её сбой ничего из этого не держит.
+      // и тогда, когда упали метрики. Зависимые прогоны снимаются с очереди синхронно до следующего tick().
       for (const e of live.execs.values()) this.app.bindings.unbindAll(e);
       live.hold.release();
       this.live.delete(run.id);
       for (const k of [...this.frozen.keys()]) if (k.startsWith(`${run.id}/`)) this.frozen.delete(k);
+      if (!job && (run.status === 'stopped' || run.status === 'failed')) {
+        cancelled = this.detachDependents(run.id, run.status === 'stopped' ? `исходный прогон #${run.id} остановлен` : `исходный прогон #${run.id} упал`);
+      }
       setImmediate(() => this.tick());
     }
     await this.app.store.saveRun(run);
     this.publish(run);
+    if (cancelled.length) await this.saveCancelled(cancelled);
     log.info(`Прогон #${run.id} — ${run.status}${job ? ` (дозапуск ${job.rerun.n}: ${job.rerun.kind})` : ''}`);
   }
 
@@ -574,6 +686,8 @@ export class RunManager {
         line.senderId = `${app.env.senderPrefix}${r.basket.id}-r${run.id}-${line.index}-${randomHex(3)}`;
         live.hold.add(line.senderId);
       }
+      // Актуализируем историю оператора в момент фактического старта линии (прогон мог ждать завершения исходного в очереди).
+      if (!job) line.history = app.operators.history(line.senderId);
       // Оператор начал этот прогон: шаг в журнале операторов сразу, до первого запроса агенту. У дозапуска шаг уже есть.
       app.operators.record(line.senderId, runStep(run, line.index));
       if (!job || line.prep.status === 'pending') this.operatorPrep(run, line);
@@ -587,8 +701,8 @@ export class RunManager {
         const first = Math.min(...job.indexes);
         for (const i of line.items) if (i.index < first && i.kind === 'case' && i.outcome && i.outcome !== 'technical') for (const l of i.stats?.lessons ?? []) prior.add(l);
       }
-      const training = r.basket.type === 'training';
-      const cur = r.basket.curator;
+      const training = r.mode.type === 'training';
+      const cur = r.mode.curator;
       // Агент не освободил сессию после прерванного запроса: следующие кейсы ждали бы его по очереди — линия останавливается.
       const stuck = (): boolean => {
         const u = channel.unfinishedFor(line.senderId);
@@ -692,7 +806,7 @@ export class RunManager {
    * пока не исчерпан retries (решение владельца от 12.11.2026). Capture, счётчик curator и уроки линии — по итоговой попытке.
    */
   private async runItem(run: RunRecord, line: LineRecord, rec: ItemRecord, item: ResolvedItem, deps: Deps): Promise<void> {
-    const training = deps.live.resolved.basket.type === 'training';
+    const training = deps.live.resolved.mode.type === 'training';
     let a = await this.runAttempt(run, line, rec, item, deps);
     for (let n = 0; n < (run.settings.retries ?? 0) && RETRYABLE_STATUSES.has(a.exec.status) && !deps.signal.aborted; n++) {
       if (training) rec.steps.capture = { status: 'not_sent', signal: null, path: null, reason: 'кейс прерван технически, повтор на месте' };
@@ -744,7 +858,7 @@ export class RunManager {
       // Контракт — из снимка запуска, а не из текущих настроек: «Проверить файлы снова» не меняет идущий прогон.
       contract: r.contract!,
       solution,
-      basketType: r.basket.type,
+      basketType: r.mode.type,
       senderId: line.senderId,
       caseNumber,
       requestRef: requestRef(caseNumber, app.secret),
@@ -775,8 +889,8 @@ export class RunManager {
     const outcome = await runDialog(exec, {
       channel: deps.channel,
       operator: deps.operator,
-      mode: r.basket.type,
-      checkingConfirmations: r.basket.checking.confirmations,
+      mode: r.mode.type,
+      checkingConfirmations: r.mode.checking.confirmations,
       limits: item.limits,
       confirmationTimeoutMs: app.env.agentMcpTimeoutMs - app.env.operatorMarginMs,
       priorLessons: deps.prior,
@@ -1012,7 +1126,7 @@ export class RunManager {
           if (!saved) throw new Error('журнал кейса не найден');
           const http = (await app.store.loadHttp(run.id, name)) ?? [];
           const exec = Execution.restore(
-            { id: saved.id, mode: 'auto', caseDef: item.caseDef, contract: r.contract!, solution: item.solution, basketType: r.basket.type, senderId: saved.senderId, caseNumber: saved.caseNumber, requestRef: saved.requestRef, taskIdScope: r.agent.request.taskIdScope, env: app.env, run: saved.run },
+            { id: saved.id, mode: 'auto', caseDef: item.caseDef, contract: r.contract!, solution: item.solution, basketType: r.mode.type, senderId: saved.senderId, caseNumber: saved.caseNumber, requestRef: saved.requestRef, taskIdScope: r.agent.request.taskIdScope, env: app.env, run: saved.run },
             saved,
             http,
           );

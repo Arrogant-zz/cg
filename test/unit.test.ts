@@ -9,7 +9,7 @@ import type { BasketDef, StubDef } from '../src/config/types.js';
 import { renderLines, renderValue } from '../src/util/template.js';
 import { queryPath, setPath } from '../src/util/jsonpath.js';
 import { parseCapture, parseCurator } from '../src/agent/commands.js';
-import { buildPlan, describePlan } from '../src/runner/plan.js';
+import { buildPlan, describePlan, effectiveMode } from '../src/runner/plan.js';
 import { loadRegistry } from '../src/config/loader.js';
 import { resolveRun } from '../src/runner/resolve.js';
 import { loadEnv } from '../src/env.js';
@@ -85,28 +85,112 @@ test('строки результата capture и curator ищутся по в�
 
 test('план команд: curator каждые 2 и финальный проход неполной пачки; в проверке curator нет', () => {
   const items = [1, 2, 3, 4, 5].map((i) => ({ kind: 'solution' as const, index: i - 1, solution: `s${i}`, limits: {}, note: '' }));
-  const b: BasketDef = { id: 'b', title: 'b', type: 'training', description: '', curator: { enabled: true, every: 2, final: true, resetBefore: true }, checking: { confirmations: 'approve' }, items, source: { file: 'b', hash: '', text: '' } };
+  const b: BasketDef = { id: 'b', title: 'b', type: 'training', description: '', hasCurator: true, curator: { enabled: true, every: 2, final: true, resetBefore: true }, checking: { confirmations: 'approve' }, items, source: { file: 'b', hash: '', text: '' } };
   const passes = buildPlan(b).filter((s) => s.kind === 'curator') as any[];
   assert.deepEqual(passes.map((p) => [p.afterPos, p.reason]), [
     [2, 'every'],
     [4, 'every'],
     [5, 'final'],
   ]);
-  const plan = buildPlan({ ...b, type: 'checking', curator: { ...b.curator, enabled: false } });
+  const plan = buildPlan({ ...b, type: 'checking', hasCurator: false, curator: { ...b.curator, enabled: false } });
   assert.ok(plan.every((s) => s.kind === 'case' && !s.capture));
 });
 
 test('план команд: явный шаг curator выполняется и без блока curator — описание плана по его проходам', () => {
   const solution = (index: number) => ({ kind: 'solution' as const, index, solution: `s${index}`, limits: {}, note: '' });
   // Так загрузчик разбирает обучающую корзину без блока curator.
-  const b: BasketDef = { id: 'b', title: 'b', type: 'training', description: '', curator: { enabled: false, every: 0, final: false, resetBefore: true }, checking: { confirmations: 'approve' }, items: [solution(0), { kind: 'curator', index: 1, note: '' }, solution(2)], source: { file: 'b', hash: '', text: '' } };
+  const b: BasketDef = { id: 'b', title: 'b', type: 'training', description: '', hasCurator: false, curator: { enabled: false, every: 0, final: false, resetBefore: true }, checking: { confirmations: 'approve' }, items: [solution(0), { kind: 'curator', index: 1, note: '' }, solution(2)], source: { file: 'b', hash: '', text: '' } };
   const plan = buildPlan(b);
   assert.deepEqual(plan.filter((s) => s.kind === 'curator').map((s: any) => [s.afterPos, s.reason]), [[1, 'explicit']]);
   assert.ok(describePlan(b, plan).includes('/skill-curator на явных шагах корзины: после 1-го.'));
-  const final: BasketDef = { ...b, curator: { enabled: true, every: 0, final: true, resetBefore: true }, items: [solution(0), solution(1)] };
+  const final: BasketDef = { ...b, hasCurator: true, curator: { enabled: true, every: 0, final: true, resetBefore: true }, items: [solution(0), solution(1)] };
   assert.ok(describePlan(final, buildPlan(final)).includes('/skill-curator один раз в конце корзины: финальный после 2-го.'), 'финальный проход — не явный шаг');
-  const none: BasketDef = { ...b, items: [solution(0)] };
-  assert.ok(describePlan(none, buildPlan(none)).includes('/skill-curator в этой корзине не запускается.'));
+  const none: BasketDef = { ...b, hasCurator: true, items: [solution(0)] };
+  assert.ok(describePlan(none, buildPlan(none)).includes('/skill-curator в этом прогоне не запускается.'));
+  // В проверяющем режиме явный шаг curator и блок curator пропускаются.
+  const checkMode = effectiveMode({ type: 'checking', curator: null, checking: null }, { ...b, hasCurator: true, curator: { enabled: true, every: 1, final: true, resetBefore: true } });
+  const checkPlan = buildPlan(b, checkMode);
+  assert.equal(checkPlan.length, 2);
+  assert.ok(checkPlan.every((s) => s.kind === 'case' && !s.capture));
+});
+
+test('универсальные корзины: необязательный type, совместные curator и checking, переопределение режима в runs/*.yaml и предупреждение facts-only', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawgym-universal-basket-'));
+  try {
+    fs.cpSync(CONFIG, dir, { recursive: true });
+    // Корзина без type с блоком curator, явным шагом curator и блоком checking.
+    fs.writeFileSync(
+      path.join(dir, 'baskets/universal.yaml'),
+      YAML.stringify({
+        id: 'universal',
+        title: 'Универсальная корзина',
+        curator: { every: 2, final: true, resetBefore: true },
+        checking: { confirmations: 'operator' },
+        items: [
+          { solution: 'spasibo-bonus-missing/explain-now' },
+          { curator: true },
+          { solution: 'card-hold-amount/facts-only' },
+        ],
+      }),
+    );
+    // Проверяющая корзина с блоком curator и явным шагом curator больше не даёт ошибку проверки файлов.
+    fs.writeFileSync(
+      path.join(dir, 'baskets/check-with-cur.yaml'),
+      YAML.stringify({
+        id: 'check-with-cur',
+        title: 'Проверка с curator',
+        type: 'checking',
+        curator: { every: 1, final: true },
+        items: [{ solution: 'spasibo-bonus-missing/facts-only' }, { curator: true }],
+      }),
+    );
+    // Файл прогона переопределяет тип обучающей корзины на checking и наоборот.
+    fs.writeFileSync(
+      path.join(dir, 'runs/check-on-train.yaml'),
+      YAML.stringify({
+        id: 'check-on-train',
+        title: 'Проверка поверх обучающей корзины',
+        basket: 'universal',
+        type: 'checking',
+        checking: { confirmations: 'approve' },
+        agent: 'fake-agent',
+        models: { operator: 'fake-operator', judge: 'fake-judge' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, 'runs/train-on-check.yaml'),
+      YAML.stringify({
+        id: 'train-on-check',
+        title: 'Обучение поверх проверяющей корзины',
+        basket: 'second-line-check',
+        type: 'training',
+        agent: 'fake-agent',
+        models: { operator: 'fake-operator', judge: 'fake-judge' },
+      }),
+    );
+    const reg = await loadRegistry(dir);
+    assert.deepEqual(reg.issues.filter((i) => i.severity === 'error'), [], 'ошибок загрузки нет');
+    const uni = reg.baskets.get('universal')!;
+    assert.equal(uni.type, null);
+    assert.equal(uni.hasCurator, true);
+    const env = loadEnv({ FAKE_AGENT_URL: 'http://127.0.0.1:8091/a2a', FAKE_GIGACHAT_URL: 'http://127.0.0.1:8092' }, REPO);
+
+    const pCheck = resolveRun(reg, env, 'check-on-train');
+    assert.equal(pCheck.ok, true);
+    assert.equal(pCheck.resolved!.mode.type, 'checking');
+    assert.equal(pCheck.resolved!.mode.checking.confirmations, 'approve');
+    assert.ok(pCheck.plan.every((s) => s.kind === 'case' && !s.capture), 'в проверке явный шаг curator пропущен');
+    assert.equal(pCheck.resolved!.items.length, 2, 'шаг curator не попадает в items проверки');
+
+    const pTrain = resolveRun(reg, env, 'train-on-check');
+    assert.equal(pTrain.ok, true);
+    assert.equal(pTrain.resolved!.mode.type, 'training');
+    assert.deepEqual(pTrain.resolved!.mode.curator, { enabled: true, every: 0, final: true, resetBefore: true }, 'дефолтный финальный curator для корзины без блока curator');
+    assert.ok(pTrain.plan.some((s) => s.kind === 'curator' && s.reason === 'final'));
+    assert.ok(pTrain.issues.some((i) => i.severity === 'warning' && i.field === 'operator.style' && /facts-only/.test(i.reason)), 'предупреждение о facts-only в обучении');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('белый список хостов агента', () => {
@@ -361,9 +445,19 @@ test('продолжение на тестовом операторе: посл�
   }
   assert.equal(resolveRun(reg, env, 'demo-check-trained', { continueFrom: 'new' }, [run(3)]).resolved!.operator.mode, 'new', 'при запуске можно выбрать нового');
   assert.match(errors(resolveRun(reg, env, 'demo-check', { continueFrom: 5 }, [run(5, { settings: { agent: { id: 'aef-claw' } } })]))[0], /работал с агентом «aef-claw»/);
-  assert.match(errors(resolveRun(reg, env, 'demo-check', { continueFrom: 6 }, [run(6, { status: 'running' })]))[0], /не завершён/);
-  const busy = resolveRun(reg, env, 'demo-check', { continueFrom: 7 }, [run(7), run(8, { status: 'queued', lines: [{ index: 1, senderId: 's-7', history: [] }] })]);
-  assert.match(errors(busy)[0], /занят прогоном #8/);
+  assert.match(errors(resolveRun(reg, env, 'demo-check', { continueFrom: 6 }, [run(6, { status: 'failed' })]))[0], /упал/);
+  // Прогон в работе или в очереди можно продолжить в цепочке; блокирует только активная ручная сессия.
+  assert.equal(resolveRun(reg, env, 'demo-check', { continueFrom: 6 }, [run(6, { status: 'running' })]).ok, true);
+  assert.equal(resolveRun(reg, env, 'demo-check', { continueFrom: 7 }, [run(7), run(8, { status: 'queued', lines: [{ index: 1, senderId: 's-7', history: [] }] })]).ok, true);
+  const manualBusy = resolveRun(
+    reg,
+    env,
+    'demo-check',
+    { continueFrom: 7 },
+    [run(7)],
+    { history: () => [], holder: () => 'ручной сессией m-0001', manualHolder: () => 'ручной сессией m-0001' },
+  );
+  assert.match(errors(manualBusy)[0], /занят ручной сессией m-0001/);
 
   // Продолжение от старого прогона: после него оператор прошёл обучение #8 — история и скиллы текущие, отката нет (ревью 28.10.2026).
   const later = resolveRun(reg, env, 'demo-check', { continueFrom: 7 }, [
@@ -384,15 +478,25 @@ test('тестовые операторы: резерв на весь прого
     await store.init();
     const ops = new TestOperators(store, stand);
     await ops.init([], []);
-    // Резерв — один синхронный шаг: второй запуск на занятом операторе получает 409, частичного резерва нет.
-    const a = ops.reserve(['s-1'], 'run', 'прогоном #1');
+    // Резерв — один синхронный шаг: ручная сессия на занятом операторе получает 409, частичного резерва нет.
+    const a = ops.reserve(['s-1'], 'run', 'прогоном #1', { allowRunQueue: true });
     assert.throws(() => ops.reserve(['s-2', 's-1'], 'manual', 'ручной сессией m-0001'), (e: any) => e.status === 409 && /занят прогоном #1: дождитесь его завершения/.test(e.message));
     assert.equal(ops.holder('s-2'), null, 'при отказе ничего не занято');
+    // Второй прогон может встать в очередь на том же операторе, но ручная сессия и дозапуск (без allowRunQueue) блокируются.
+    const b = ops.reserve(['s-1'], 'run', 'прогоном #2', { allowRunQueue: true });
+    assert.throws(() => ops.reserve(['s-1'], 'run', 'дозапуском #1'), (e: any) => e.status === 409);
+    assert.throws(() => ops.reserve(['s-1'], 'manual', 'ручной сессией m-0002'), (e: any) => e.status === 409);
+    assert.equal(ops.manualHolder('s-1'), null);
     a.add('s-3');
     assert.equal(ops.holder('s-3'), 'прогоном #1');
     a.release();
+    assert.equal(ops.holder('s-1'), 'прогоном #2', 'второй прогон в очереди держит резерв до своего завершения');
+    b.release();
     assert.equal(ops.holder('s-1'), null);
-    ops.reserve(['s-1'], 'manual', 'ручной сессией m-0001').release();
+    const m = ops.reserve(['s-1'], 'manual', 'ручной сессией m-0001');
+    assert.equal(ops.manualHolder('s-1'), 'ручной сессией m-0001');
+    assert.throws(() => ops.reserve(['s-1'], 'run', 'прогоном #3', { allowRunQueue: true }), (e: any) => e.status === 409 && /ручной сессией m-0001/.test(e.message));
+    m.release();
 
     // Журнал: шаги пишутся при старте и сохраняются; после перезапуска история та же, даже если прогон #2 удалён.
     ops.record('s-1', { kind: 'run', run: 1, title: 'Проверка', type: 'checking', line: 1 });

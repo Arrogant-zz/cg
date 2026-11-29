@@ -531,21 +531,25 @@ test('тестовый оператор: занят на весь прогон �
   try {
     const a0 = await run('demo-check');
     const sender = a0.lines[0].senderId;
-    // Два одновременных продолжения на одном операторе: второй запуск отклонён, а не идёт параллельно (ревью 28.10.2026).
+    // Два одновременных продолжения на одном операторе встают друг за другом в очередь; пока оператор занят прогонами, ручная сессия отклоняется (409).
     const both = await Promise.all([1, 2].map(() => t.api('POST', '/api/runs', { config: 'demo-check', overrides: { continueFrom: a0.id } })));
-    assert.deepEqual(both.map((r) => r.status).sort(), [200, 422], JSON.stringify(both.map((r) => r.data)));
-    const refused = both.find((r) => r.status === 422)!.data;
-    assert.ok(refused.details.some((i: any) => new RegExp(`Оператор прогона #${a0.id} занят (запускаемым прогоном|прогоном #\\d+)`).test(i.reason)), JSON.stringify(refused));
-    const a1 = both.find((r) => r.status === 200)!.data;
-    assert.equal((await t.api('GET', '/api/runs')).data.runs.filter((r: any) => r.senders.includes(sender) && r.id !== a0.id).length, 1, 'на операторе один прогон');
-    // Пока прогон идёт, ручная сессия на его операторе тоже не открывается.
+    assert.deepEqual(both.map((r) => r.status), [200, 200], JSON.stringify(both.map((r) => r.data)));
+    const [a1, a2] = both.map((r) => r.data).sort((x, y) => x.id - y.id);
+    assert.equal((await t.api('GET', '/api/runs')).data.runs.filter((r: any) => r.senders.includes(sender) && r.id !== a0.id).length, 2, 'оба прогона встали в очередь на операторе');
+    // Пока прогон идёт или ждёт в очереди, ручная сессия на его операторе не открывается.
     const manualBusy = await t.api('POST', '/api/manual', { case: 'spasibo-bonus-missing', agent: 'fake-agent', sender: { mode: 'existing', id: sender } });
     assert.equal(manualBusy.status, 409);
-    assert.match(manualBusy.data.error, new RegExp(`Тестовый оператор занят прогоном #${a1.id}: дождитесь его завершения`));
+    assert.match(manualBusy.data.error, /Тестовый оператор занят прогоном #\d+: дождитесь его завершения/);
+    // Снимаем второй ожидающий прогон, чтобы дальше проверить историю с одним продолжением a1.
+    assert.equal((await t.api('POST', `/api/runs/${a2.id}/stop`, {})).status, 200);
     await t.waitRun(a1.id);
 
     // Ручная сессия на существующем операторе — шаг его истории: в ней можно отправить /case-capture и /skill-curator.
     const m = (await t.api('POST', '/api/manual', { case: 'spasibo-bonus-missing', agent: 'fake-agent', sender: { mode: 'existing', id: sender } })).data;
+    // Пока ручная сессия открыта, запуск автоматического прогона на этом же операторе отклонён (422).
+    const runWhileManual = await t.api('POST', '/api/runs', { config: 'demo-check', overrides: { continueFrom: a0.id } });
+    assert.equal(runWhileManual.status, 422);
+    assert.ok(runWhileManual.data.details.some((i: any) => new RegExp(`Оператор прогона #${a0.id} занят ручной сессией ${m.key}`).test(i.reason)), JSON.stringify(runWhileManual.data));
     const idle = await until(async () => {
       const x = (await t.api('GET', `/api/manual/${m.id}`)).data;
       for (const p of x.execution?.pending ?? []) await t.api('POST', `/api/manual/${m.id}/tool/${p.callId}`, p.kind === 'confirmation' ? { action: 'reject' } : { action: 'error', message: 'нет данных' });

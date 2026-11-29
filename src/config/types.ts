@@ -201,11 +201,21 @@ export interface CuratorPolicy {
   resetBefore: boolean;
 }
 
+/** Действующий режим прогона: тип и его параметры (curator для обучения, checking.confirmations для проверки). */
+export interface RunMode {
+  type: BasketType;
+  curator: CuratorPolicy;
+  checking: { confirmations: 'approve' | 'operator' };
+}
+
 export interface BasketDef {
   id: string;
   title: string;
-  type: BasketType;
+  /** Режим по умолчанию из файла корзины; null — универсальная корзина без заданного типа. */
+  type: BasketType | null;
   description: string;
+  /** true — блок curator был явно задан в файле корзины. */
+  hasCurator: boolean;
   curator: CuratorPolicy;
   checking: { confirmations: 'approve' | 'operator' };
   items: BasketItem[];
@@ -331,6 +341,12 @@ export interface RunConfigDef {
   id: string;
   title: string;
   basket: string;
+  /** Режим прогона; null — наследуется из корзины (или checking, если у корзины тип не задан). */
+  type: BasketType | null;
+  /** Переопределение политики curator для обучающего прогона; null — из корзины или дефолт обучения. */
+  curator: Partial<CuratorPolicy> | null;
+  /** Переопределение настроек проверяющего прогона; null — из корзины. */
+  checking: { confirmations?: 'approve' | 'operator' } | null;
   agent: string;
   models: { operator: string | null; judge: string | null };
   /** Продолжить на тестовом операторе последнего завершённого прогона этой настройки; null — новый оператор со стартовыми скиллами сборки. */
@@ -341,6 +357,8 @@ export interface RunConfigDef {
   /** Повторов на месте после технического сбоя LLM-оператора, /reset или агента; по умолчанию 1, 0 — выключено. */
   retries: number;
   startAt: string | null;
+  /** Происхождение настройки: файл в config/runs/ или конструктор интерфейса/API. */
+  origin?: 'config' | 'ui';
   source: Source;
 }
 
@@ -364,3 +382,6 @@ export const DEFAULT_LIMITS: Limits = { maxTurns: 20, maxDurationSec: 900, maxOp
 
 /** Повтор на месте по умолчанию — одна повторная попытка (решение владельца от 12.11.2026). */
 export const DEFAULT_RETRIES = 1;
+
+/** Политика curator по умолчанию при обучении корзины без собственного блока curator (решение владельца от 29.11.2026). */
+export const DEFAULT_TRAINING_CURATOR: CuratorPolicy = { enabled: true, every: 0, final: true, resetBefore: true };

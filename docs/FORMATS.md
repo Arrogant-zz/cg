@@ -145,28 +145,33 @@ limits: { maxTurns: 20 }              # переопределение лими�
 ```yaml
 id: second-line-train
 title: Обучение · СберСпасибо и операции по картам
-type: training                        # training | checking; смешивать нельзя
-curator:                              # только training; без блока — только явные шаги curator
+type: training                        # необязательно: training | checking — режим по умолчанию при запуске
+curator:                              # настройки обучения (при запуске как checking пропускаются)
   every: 2                            # каждые N завершённых решений; 0 — без периодических
   final: true                         # дополнительный проход в конце неполной пачки
   resetBefore: true                   # /reset перед /skill-curator (по умолчанию да)
   # enabled: false                    # выключить периодические и финальный проходы; явные шаги остаются
-checking:                             # только checking
+checking:                             # настройки проверки (при запуске как training не действуют)
   confirmations: approve              # approve — без вмешательства оператора; operator — решает LLM
 items:                                # фиксированный порядок; решение может повторяться
   - solution: spasibo-bonus-missing/explain-now
-    limits: { maxTurns: 12 }          # лимиты конкретного элемента; в проверяющей корзине — ещё maxReminders
-  - curator: true                     # явный шаг curator (только training); выполняется и без блока curator
+    limits: { maxTurns: 12 }          # лимиты конкретного элемента; в проверяющем прогоне — ещё maxReminders
+  - curator: true                     # явный шаг curator (в проверке пропускается)
 ```
 
-В проверяющей корзине блок `curator` с проходами и шаги `curator` — ошибка. Явный шаг выполняется всегда и обнуляет счётчик curator; план команд и проверка подключения агента перед запуском его учитывают.
+Поле `type` в корзине необязательно (решение владельца от 29 ноября 2026 года): одну и ту же корзину можно запускать как в обучающем, так и в проверяющем режиме, выбирая тип в конструкторе запуска или в файле прогона. Наличие `curator` (включая явные шаги `curator: true`) и `checking` в одном файле корзины допустимо: при проверяющем прогоне шаги и блок `curator` пропускаются, а при обучающем прогоне на корзине без блока `curator` и явных шагов `curator` по умолчанию действует финальный проход (`enabled: true, every: 0, final: true, resetBefore: true`). Явный шаг в обучении выполняется всегда и обнуляет счётчик curator.
 
 ## Настройка прогона — `runs/<id>.yaml`
+
+Файлы в `runs/` необязательны: прогон можно собрать и запустить напрямую из веб-интерфейса или через `POST /api/runs`, а файлы в `runs/` служат готовыми шаблонами в интерфейсе и входными настройками для CLI (`clawgym preview` / `clawgym run`).
 
 ```yaml
 id: demo-train
 title: Обучение · вторая линия · fake-agent
-basket: second-line-train             # тип прогона берётся из корзины
+basket: second-line-train
+type: training                        # необязательно: training | checking; без него — type корзины (иначе checking)
+# curator: { enabled: true, every: 2, final: true, resetBefore: true }   # необязательное переопределение для training
+# checking: { confirmations: approve }                                   # необязательное переопределение для checking
 agent: fake-agent
 models:
   operator: fake-operator             # обязательно
@@ -441,6 +446,7 @@ params:
 | `run.json` → `lines[].items[]` | `resultSeq` | Граница результата итоговой попытки: проверки и судья смотрят события не дальше неё. В прежних записях `null` — переоценка берёт событие перед итоговым статусом диалога |
 | `run.json` → `lines[].items[]` | `reevaluated` | Итог оценки получен повторным вызовом судьи — сразу после сбоя или переоценкой после прогона |
 | `run.json` → `lines[].items[].steps.capture` | `status: interrupted` | Capture прерван перезапуском ClawGym: агент мог его принять, в счётчик curator кейс не вошёл |
+| `run.json` | `origin` | Необязательно (с 29 ноября 2026 года, `CONTRACTS.md`, правило 32): `"ui"` для прогона, запущенного напрямую из интерфейса или API без файла в `config/runs/`, иначе `"config"` (по умолчанию у прежних записей). У UI-прогона `configId` и `configFile` пусты, а его каноническая конфигурация лежит в `snapshot/runs/ui-run.yaml` |
 | `run.json` | `reruns` | Дозапуски: `n`, `kind` (`rerun` — перезапуск позиций проверки, `resume` — продолжение линий обучения, `reevaluate` — переоценка), `items` или `lines`, `requestedAt`, `startedAt`, `finishedAt`, `status`, `error` и `previous` — статус и ошибки прогона и линий до дозапуска |
 | Журнал попытки → `item` | — | Позиция на конец этой попытки: журнал прежней попытки хранит её итог, а не итоговый |
 | Журнал кейса → событие `judge` | `repeat`, `replacedBy` | `repeat: inline` — повторный вызов сразу после сбоя, `after` — переоценка после прогона. У сбоя, который заменил повтор, `replacedBy` — номер события повтора |

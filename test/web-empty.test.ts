@@ -83,10 +83,68 @@ test('«Ручной режим»: без кейсов на месте выбо�
   assert.doesNotMatch(ready, /В cases\/ нет кейсов/);
 });
 
-test('«Запуск прогона» и «Корзины»: без файлов экраны называют runs/ и baskets/, запуск не предлагается', async () => {
-  api({ '/api/run-configs': [], '/api/baskets': [] });
-  const setup = await render('setup.js');
-  assert.match(setup, /В каталоге runs\/ нет файлов прогонов\./);
-  assert.doesNotMatch(setup, /Запустить прогон/, 'запуск не предлагается');
+test('«Запуск прогона» и «Корзины»: пустой runs/ не мешает конструктору, а без baskets/, agents/ или моделей оператора запуск не предлагается', async () => {
+  const dir = {
+    agents: [{ id: 'fake-agent', title: 'fake-agent', file: 'agents/fake-agent.yaml', build: null, model: null, health: null }],
+    models: [{ id: 'op', title: 'Оператор', roles: ['operator'], provider: 'gigachat-v1' }],
+    metrics: [],
+  };
+  const oneBasket = [{ id: 'b1', title: 'Корзина 1', type: null, hasCurator: false, hasExplicitCurator: false, curator: { enabled: false, every: 0, final: false, resetBefore: true }, checking: { confirmations: 'approve' }, file: 'baskets/b1.yaml', items: 2, cases: 2, errors: 0, warnings: 0 }];
+  const okPreview = {
+    ok: true,
+    issues: [],
+    plan: [],
+    planText: [],
+    metrics: [],
+    files: 5,
+    queueAhead: [],
+    sessions: { used: 0, capacity: 2 },
+    overrides: {},
+    mcpOverride: null,
+    contract: null,
+    continueFrom: null,
+    continueOptions: [],
+    resolved: {
+      title: 'Проверка · Корзина 1',
+      file: '',
+      origin: 'ui',
+      basket: { id: 'b1', title: 'Корзина 1', type: 'checking', file: 'baskets/b1.yaml', items: 2, cases: 2 },
+      mode: { type: 'checking', curator: { enabled: false, every: 0, final: false, resetBefore: true }, checking: { confirmations: 'approve' } },
+      agent: { id: 'fake-agent', title: 'fake-agent', file: 'agents/fake-agent.yaml', commands: { reset: '/reset' }, build: null, model: null },
+      testOperator: { mode: 'new' },
+      operator: { id: 'op', title: 'Оператор', provider: 'gigachat-v1' },
+      judge: null,
+      items: [],
+      limits: { maxTurns: 20, maxDurationSec: 900, maxOperatorCalls: 30, maxReminders: 2 },
+      repetitions: 1,
+      retries: 1,
+      startAt: null,
+    },
+  };
+
+  // Пустой runs/ при наличии корзин, агента и модели оператора — конструктор открывается и позволяет запустить прогон.
+  api({ '/api/run-configs': [], '/api/baskets': oneBasket, '/api/directory': dir, '/api/runs/preview': okPreview });
+  const ready = await render('setup.js');
+  assert.match(ready, /Параметры прогона/);
+  assert.match(ready, /Запустить прогон/);
+  assert.doesNotMatch(ready, /Шаблоны из runs\//);
+
+  // Пустой baskets/ — называет baskets/, запуск не предлагается.
+  api({ '/api/run-configs': [], '/api/baskets': [], '/api/directory': dir });
+  const noBaskets = await render('setup.js');
+  assert.match(noBaskets, /В каталоге baskets\/ нет корзин\./);
+  assert.doesNotMatch(noBaskets, /data-action="start"/, 'запуск не предлагается');
   assert.match(await render('baskets.js'), /В baskets\/ нет корзин\./);
+
+  // Пустой agents/ — называет agents/, запуск не предлагается.
+  api({ '/api/run-configs': [], '/api/baskets': oneBasket, '/api/directory': { ...dir, agents: [] } });
+  const noAgents = await render('setup.js');
+  assert.match(noAgents, /В каталоге agents\/ нет подключений агентов\./);
+  assert.doesNotMatch(noAgents, /data-action="start"/);
+
+  // Нет модели с ролью operator — называет models/, запуск не предлагается.
+  api({ '/api/run-configs': [], '/api/baskets': oneBasket, '/api/directory': { ...dir, models: [{ id: 'j', title: 'Судья', roles: ['judge'], provider: 'gigachat-v1' }] } });
+  const noOp = await render('setup.js');
+  assert.match(noOp, /В каталоге models\/ нет моделей с ролью operator\./);
+  assert.doesNotMatch(noOp, /data-action="start"/);
 });

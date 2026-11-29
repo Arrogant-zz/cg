@@ -8,7 +8,7 @@ import type { Env } from '../env.js';
 import { TECH_STATUSES } from '../execution/events.js';
 import { sha256 } from '../util/core.js';
 import type { InputGroup } from './inputs.js';
-import { resolveRun, type ResolvedRun } from './resolve.js';
+import { resolveRun, UI_RUN_ID, type ResolvedRun } from './resolve.js';
 import { runStep, stepLabel, type OperatorState } from './operators.js';
 import type { ItemRecord, LineRecord, OperatorStep, RunRecord } from './types.js';
 
@@ -88,12 +88,13 @@ export async function checkSnapshot(run: RunRecord, dir: string, env: Env): Prom
     return { resolved: null, errors: [{ severity: 'error', file: run.configFile, reason: 'в записи нет полного перечня входных данных: прогон сделан до 28.10.2026, собрать его из снимка нельзя' }], diffs: [], hidden: [] };
   }
   const reg = await loadRegistry(dir);
-  const cfg = reg.runs.get(run.configId);
+  const cfgId = run.configId && reg.runs.has(run.configId) ? run.configId : reg.runs.has(UI_RUN_ID) ? UI_RUN_ID : ([...reg.runs.keys()][0] ?? run.configId);
+  const cfg = reg.runs.get(cfgId);
   if (cfg) {
     cfg.continueFrom = null;
     reg.issues = reg.issues.filter((i) => !(i.file === cfg.source.file && i.field === 'continueFrom'));
   }
-  const p = resolveRun(reg, env, run.configId, { continueFrom: 'new' });
+  const p = resolveRun(reg, env, cfgId, { continueFrom: 'new' });
   const errors = p.issues.filter((i) => i.severity === 'error');
   if (!p.resolved) return { resolved: null, errors, diffs: [], hidden: [] };
 

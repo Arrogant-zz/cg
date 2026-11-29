@@ -4,8 +4,8 @@ import { renderStartMessage } from '../execution/dialog.js';
 import type { CaseDef, Issue, StubDef } from '../config/types.js';
 import { resolveEnvRefs } from '../config/loader.js';
 import { formatOverrideDiff } from '../config/contract-override.js';
-import { buildPlan, describePlan } from '../runner/plan.js';
-import { resolveRun, type RunOverrides } from '../runner/resolve.js';
+import { basketDefaultMode, buildPlan, describePlan, effectiveMode } from '../runner/plan.js';
+import { resolveRun, resolveRunInput, type RunOverrides, type RunPreview, type RunSpecInput } from '../runner/resolve.js';
 import { stepLabel, stepsAfter } from '../runner/operators.js';
 import { computeRunMetrics } from '../metrics/builtins.js';
 import { runScore, runScoreDetail } from '../metrics/score.js';
@@ -168,21 +168,40 @@ export function baskets(app: App) {
   const reg = app.registry;
   return [...reg.baskets.values()]
     .sort((a, b) => a.id.localeCompare(b.id))
-    .map((b) => ({ id: b.id, title: b.title, type: b.type, file: b.source.file, items: b.items.filter((i) => i.kind === 'solution').length, ...issueCounts(reg.issues.filter((i) => i.file === b.source.file)), firstError: reg.issues.find((i) => i.file === b.source.file && i.severity === 'error') ?? null }));
+    .map((b) => {
+      const sols = b.items.filter((i): i is Extract<typeof i, { kind: 'solution' }> => i.kind === 'solution');
+      const cases = new Set(sols.map((i) => reg.solutions.get(i.solution)?.case).filter(Boolean)).size;
+      return {
+        id: b.id,
+        title: b.title,
+        type: b.type,
+        description: b.description,
+        hasCurator: b.hasCurator,
+        hasExplicitCurator: b.items.some((i) => i.kind === 'curator'),
+        curator: b.curator,
+        checking: b.checking,
+        file: b.source.file,
+        items: sols.length,
+        cases,
+        ...issueCounts(reg.issues.filter((i) => i.file === b.source.file)),
+        firstError: reg.issues.find((i) => i.file === b.source.file && i.severity === 'error') ?? null,
+      };
+    });
 }
 
 export function basketDetail(app: App, id: string) {
   const reg = app.registry;
   const b = reg.baskets.get(id);
   if (!b) throw new HttpError(404, `Корзина «${id}» не найдена`);
-  const plan = buildPlan(b);
+  const mode = basketDefaultMode(b);
+  const plan = buildPlan(b, mode);
   let pos = 0;
   const items = b.items.map((it) => {
     if (it.kind === 'curator') return { kind: 'curator', index: it.index, note: it.note };
     pos++;
     const s = reg.solutions.get(it.solution);
     const after = plan.filter((p) => p.kind === 'curator' && p.afterPos === pos && p.reason !== 'explicit').map((p) => (p as any).reason);
-    return { kind: 'solution', index: it.index, pos, solution: it.solution, title: s?.title ?? null, case: s?.case ?? null, missing: !s, capture: b.type === 'training', curatorAfter: after, note: it.note };
+    return { kind: 'solution', index: it.index, pos, solution: it.solution, title: s?.title ?? null, case: s?.case ?? null, missing: !s, capture: mode.type === 'training', curatorAfter: after, note: it.note };
   });
   const runsUsing = [...reg.runs.values()].filter((r) => r.basket === id).map((r) => ({ id: r.id, file: r.source.file }));
   const lastRun = app.runs.list().find((r) => r.settings.basket.id === id) ?? null;
@@ -190,12 +209,14 @@ export function basketDetail(app: App, id: string) {
     id: b.id,
     title: b.title,
     type: b.type,
+    hasCurator: b.hasCurator,
+    defaultMode: mode,
     description: b.description,
     file: b.source.file,
     curator: b.curator,
     checking: b.checking,
     plan,
-    planText: describePlan(b, plan),
+    planText: describePlan(b, plan, mode),
     items,
     runsUsing,
     lastRun: lastRun ? { id: lastRun.id, title: lastRun.title, status: lastRun.status } : null,
@@ -267,7 +288,7 @@ export function runConfigs(app: App) {
         id: r.id,
         title: r.title,
         file: r.source.file,
-        basket: b ? { id: b.id, title: b.title, type: b.type, items: b.items.filter((i) => i.kind === 'solution').length } : { id: r.basket, title: r.basket, type: null, items: 0 },
+        basket: b ? { id: b.id, title: b.title, type: effectiveMode(r, b).type, items: b.items.filter((i) => i.kind === 'solution').length } : { id: r.basket, title: r.basket, type: null, items: 0 },
         agent: r.agent,
         continueFrom: r.continueFrom,
         testOperator: r.continueFrom ? `продолжение: последний прогон ${r.continueFrom}` : 'новый тестовый оператор',
@@ -278,20 +299,50 @@ export function runConfigs(app: App) {
     });
 }
 
-const FINISHED = new Set(['completed', 'stopped']);
+const CONTINUABLE = new Set(['completed', 'stopped', 'running', 'queued']);
 
 export function preview(app: App, id: string, overrides: RunOverrides) {
   const runs = app.runs.list();
   const p = resolveRun(app.registry, app.env, id, overrides, runs, app.operators);
-  const r = p.resolved;
   const cfg = app.registry.runs.get(id);
+  return buildPreviewView(app, p, { agentId: cfg?.agent ?? null, continueFrom: cfg?.continueFrom ?? null }, overrides, runs);
+}
+
+export function previewSpec(app: App, spec: RunSpecInput, overrides: RunOverrides) {
+  const runs = app.runs.list();
+  const p = resolveRunInput(app.registry, app.env, spec, overrides, runs, app.operators);
+  return buildPreviewView(app, p, { agentId: spec.agent, continueFrom: null }, overrides, runs);
+}
+
+function buildPreviewView(
+  app: App,
+  p: RunPreview,
+  meta: { agentId: string | null; continueFrom: string | null },
+  overrides: RunOverrides,
+  runs: RunRecord[],
+) {
+  const r = p.resolved;
   const queued = runs.filter((x) => x.status === 'queued' || x.status === 'running');
   // Через что оператор прошёл после прогона: продолжение возьмёт его текущие скиллы, а не те, что были сразу после прогона.
   const later = (x: RunRecord) => stepsAfter(app.operators.history(x.lines[0]?.senderId ?? ''), x.id).map(stepLabel);
-  // На чьём тестовом операторе можно продолжить: завершённые прогоны того же агента, где линии начинались.
+  // На чьём тестовом операторе можно продолжить: завершённые, остановленные, идущие и ожидающие в очереди прогоны того же агента.
   const continueOptions = runs
-    .filter((x) => FINISHED.has(x.status) && x.settings.agent.id === cfg?.agent && x.lines.some((l) => l.senderId))
-    .map((x) => ({ id: x.id, title: x.title, type: x.type, configId: x.configId, finishedAt: x.finishedAt, lines: x.lines.length, testOperator: operatorLabel(x), later: later(x) }));
+    .filter((x) => CONTINUABLE.has(x.status) && x.settings.agent.id === meta.agentId && x.lines.some((l) => l.senderId))
+    .map((x) => {
+      const sender = x.lines[0]?.senderId ?? '';
+      return {
+        id: x.id,
+        title: x.title,
+        type: x.type,
+        status: x.status,
+        configId: x.configId,
+        finishedAt: x.finishedAt ?? x.startedAt ?? x.createdAt,
+        lines: x.lines.length,
+        testOperator: operatorLabel(x),
+        later: later(x),
+        manualBusy: sender ? app.operators.manualHolder(sender) : null,
+      };
+    });
   const safeOverrides = {
     ...(overrides.continueFrom !== undefined ? { continueFrom: overrides.continueFrom } : {}),
     ...(overrides.mcpTools ? { mcpTools: { name: overrides.mcpTools.name } } : {}),
@@ -316,13 +367,15 @@ export function preview(app: App, id: string, overrides: RunOverrides) {
           enabledTools: r.contract.tools.filter((t) => t.enabled).length,
         }
       : null,
-    continueFrom: cfg?.continueFrom ?? null,
+    continueFrom: meta.continueFrom,
     continueOptions,
     resolved: r
       ? {
           title: r.config.title,
-          file: r.config.source.file,
-          basket: { id: r.basket.id, title: r.basket.title, type: r.basket.type, file: r.basket.source.file, items: r.items.filter((i) => i.kind === 'solution').length, cases: new Set(r.items.map((i) => i.caseDef?.id).filter(Boolean)).size },
+          file: r.config.origin === 'ui' ? '' : r.config.source.file,
+          origin: r.config.origin ?? 'config',
+          basket: { id: r.basket.id, title: r.basket.title, type: r.mode.type, defaultType: r.basket.type, file: r.basket.source.file, items: r.items.filter((i) => i.kind === 'solution').length, cases: new Set(r.items.map((i) => i.caseDef?.id).filter(Boolean)).size },
+          mode: r.mode,
           agent: { id: r.agent.id, title: r.agent.title, file: r.agent.source.file, commands: r.agent.commands, build: r.agent.build, model: r.agent.model },
           testOperator:
             r.operator.mode === 'continue'
@@ -331,6 +384,7 @@ export function preview(app: App, id: string, overrides: RunOverrides) {
                   run: r.operator.source.id,
                   title: r.operator.source.title,
                   type: r.operator.source.type,
+                  status: r.operator.source.status,
                   lines: r.operator.lines,
                   history: (r.operator.lines[0]?.history ?? []).map(stepLabel),
                   later: later(r.operator.source),
@@ -380,6 +434,8 @@ export function runListItem(r: RunRecord) {
     type: r.type,
     status: r.status,
     error: r.error,
+    origin: r.origin ?? 'config',
+    basketId: r.settings.basket?.id ?? null,
     configId: r.configId,
     configFile: r.configFile,
     mcpFile: r.settings.contract?.override?.name ?? null,
@@ -426,5 +482,5 @@ export function retriesOf(r: RunRecord) {
 export function runDetail(r: RunRecord, dorun: DorunState | null = null) {
   // Балл прогона — с баллами линий и кейсов: страница берёт балл кейса по линии и индексу элемента.
   const mcpOverrideSummary = r.settings.contract?.override ? formatOverrideDiff(r.settings.contract.override.diff) : null;
-  return { ...r, testOperatorLabel: operatorLabel(r), mcpOverrideSummary, summary: r.status === 'running' || !r.summary ? computeRunMetrics(r) : r.summary, retried: retriesOf(r), score: runScoreDetail(r), dorun };
+  return { ...r, origin: r.origin ?? 'config', basketId: r.settings.basket?.id ?? null, testOperatorLabel: operatorLabel(r), mcpOverrideSummary, summary: r.status === 'running' || !r.summary ? computeRunMetrics(r) : r.summary, retried: retriesOf(r), score: runScoreDetail(r), dorun };
 }

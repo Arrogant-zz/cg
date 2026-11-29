@@ -217,12 +217,6 @@ function retriedNote(run) {
   return parts.length ? ` · итог ${parts.join(', ')}` : '';
 }
 
-/** Проверка для обученного оператора: настройка с тем же агентом, лучше та, что продолжает файл этого прогона. */
-function nextCheckConfig(run, configs) {
-  const same = configs.filter((c) => c.basket.type === 'checking' && c.agent === run.settings.agent.id);
-  return same.find((c) => c.continueFrom === run.configId) ?? same[0] ?? null;
-}
-
 /** Скиллы остались у тестового оператора в агенте (решение владельца от 27.10.2026): следующий прогон может продолжить на нём. */
 function operatorAside(run, line) {
   const finished = run.status === 'completed' || run.status === 'stopped';
@@ -231,7 +225,7 @@ function operatorAside(run, line) {
 <span class="sm">${run.testOperatorLabel}</span>
 ${run.lines.map((l) => html`<div class="okr">${mk(l.error ? 'tech' : l.senderId ? true : 'na')}<span class="mono" style="font-size: 12px; word-break: break-all">${l.senderId || 'линия не начиналась'}</span><span class="cap">${run.lines.length > 1 ? `линия ${l.index}` : 'x-a2a-sender-id'}</span></div>${l.error ? html`<span class="cap">${l.error}</span>` : ''}`)}
 <span class="cap">${run.type === 'training' ? 'Выученное за прогон осталось у оператора в агенте: ClawGym скиллы не выгружает. Что сделал curator — в проходах ниже.' : 'Проверка не отправляла /case-capture и /skill-curator: скиллы оператора не менялись.'}</span>
-${finished && line.senderId ? html`<a class="btn" href="/runs/new?continue=${run.id}">${icon('play')}Продолжить на этом операторе</a>` : ''}
+${finished && line.senderId ? html`<a class="btn" href="/runs/new?from=${run.id}&continue=${run.id}">${icon('play')}Продолжить на этом операторе</a>` : ''}
 </section></aside>`;
 }
 
@@ -370,12 +364,13 @@ function dorunSection(run) {
 </section>`;
 }
 
-function headerActions(run, configs) {
+function headerActions(run) {
   if (run.status === 'running' || run.status === 'queued') {
     return html`<div class="ph-a" style="flex-direction: column; align-items: flex-end; gap: 6px"><button class="btn stop" type="button" data-action="stop">${icon('stop')}${run.status === 'queued' ? 'Убрать из очереди' : 'Остановить прогон'}</button><span class="cap" style="max-width: 300px; text-align: right">Новые кейсы не начнутся. Текущий шаг и отправленные команды сохранятся в результате.</span></div>`;
   }
-  const check = run.type === 'training' && run.status === 'completed' ? nextCheckConfig(run, configs) : null;
-  return html`<div class="ph-a"><a class="btn" href="/compare?b=${run.id}">${icon('compare')}Сравнить</a>${check ? html`<a class="btn pri" href="/runs/new?config=${encodeURIComponent(check.id)}&continue=${run.id}">${icon('play')}Проверить на этом операторе</a>` : ''}<button class="btn ghost del" type="button" data-action="remove" data-title="${run.title}">${icon('trash')}Удалить</button></div>`;
+  const canCheck = run.type === 'training' && run.status === 'completed';
+  const canRepeat = run.status === 'completed' || run.status === 'stopped';
+  return html`<div class="ph-a"><a class="btn" href="/compare?b=${run.id}">${icon('compare')}Сравнить</a>${canRepeat ? html`<a class="btn" href="/runs/new?from=${run.id}">${icon('refresh')}Повторить настройки</a>` : ''}${canCheck ? html`<a class="btn pri" href="/runs/new?from=${run.id}&type=checking&continue=${run.id}">${icon('play')}Проверить на этом операторе</a>` : ''}<button class="btn ghost del" type="button" data-action="remove" data-title="${run.title}">${icon('trash')}Удалить</button></div>`;
 }
 
 export async function render(ctx) {
@@ -393,14 +388,14 @@ export async function render(ctx) {
       live = null;
     }
   }
-  const configs = running ? [] : await get('/api/run-configs').catch(() => []);
   const dur = run.startedAt ? fmtDur(since(run.startedAt, run.finishedAt)) : '';
   const statusExtra = run.status === 'running' ? dur : run.finishedAt ? `${fmtDate(run.finishedAt)}${dur ? ` · ${dur}` : ''}` : '';
+  const sourceBadge = run.configFile ? ref(run.configFile) : html`<span class="ref">из интерфейса · ${run.settings.basket.id}</span>`;
   const head = html`<div class="col" style="gap: 14px">
 <nav class="crumbs" aria-label="Путь"><a href="/">Прогоны</a>${icon('chevRight', 's14')}<span>#${run.id}</span></nav>
 <header class="ph">
-<div class="ph-t"><div class="row" style="gap: 12px">${typeBadge(run.type)}${runStatus(run, statusExtra)}${ref(run.configFile)}</div><h1 class="h1">#${run.id} ${run.title}</h1>${run.error ? html`<p class="lede" style="color: #4B3BA0">${run.error}</p>` : ''}</div>
-${headerActions(run, configs)}
+<div class="ph-t"><div class="row" style="gap: 12px">${typeBadge(run.type)}${runStatus(run, statusExtra)}${sourceBadge}</div><h1 class="h1">#${run.id} ${run.title}</h1>${run.error ? html`<p class="lede" style="color: #4B3BA0">${run.error}</p>` : ''}</div>
+${headerActions(run)}
 </header>
 ${strip(run)}
 ${lineTabs(run, lineIdx)}

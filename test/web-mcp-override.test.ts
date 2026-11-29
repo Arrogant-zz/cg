@@ -58,25 +58,38 @@ const basePreview = {
 
 test('setup.js: базовый режим, выбор валидного файла MCP через POST preview, невалидный файл блокирует запуск, сброс на базовый', async () => {
   const mod = await web('pages/setup.js');
+  const baskets = [{ id: 'b1', title: 'Корзина', type: 'checking', hasCurator: false, hasExplicitCurator: false, curator: { enabled: false, every: 0, final: false, resetBefore: true }, checking: { confirmations: 'approve' }, file: 'baskets/b1.yaml', items: 4, cases: 4, errors: 0, warnings: 0 }];
+  const dir = {
+    agents: [{ id: 'fake-agent', title: 'FakeAgent', file: 'agents/fake-agent.yaml', build: null, model: null, health: null }],
+    models: [
+      { id: 'op', title: 'Оператор', roles: ['operator'], provider: 'gigachat-v1' },
+      { id: 'jg', title: 'Судья', roles: ['judge'], provider: 'gigachat-v1' },
+    ],
+    metrics: [],
+  };
   const configs = [{ id: 'demo-check', title: 'Проверка', file: 'runs/demo-check.yaml', basket: { id: 'b1', title: 'Корзина', type: 'checking', items: 4 }, agent: 'fake-agent', continueFrom: null, testOperator: 'новый', ok: true, errors: 0, warnings: 0, lastRun: null }];
 
-  // 1. Базовый контракт — GET preview, кнопка «Подложить файл MCP…».
+  // 1. Базовый контракт — POST /api/runs/preview, кнопка «Подложить файл MCP…».
   let calls = mockFetch({
+    'GET /api/baskets': () => baskets,
+    'GET /api/directory': () => dir,
     'GET /api/run-configs': () => configs,
-    'GET /api/run-configs/demo-check/preview': () => basePreview,
+    'POST /api/runs/preview': () => basePreview,
   });
   const ctx: any = { params: [], query: new URLSearchParams(), state: {} };
   const htmlBase = String(await mod.render(ctx));
   assert.match(htmlBase, /Контракт MCP/);
   assert.match(htmlBase, /Подложить файл MCP…/);
   assert.ok(!htmlBase.includes('Сбросить на базовый'));
-  assert.ok(calls.some((c) => c.method === 'GET' && c.url === '/api/run-configs/demo-check/preview'));
+  assert.ok(calls.some((c) => c.method === 'POST' && c.url === '/api/runs/preview'));
 
-  // 2. Валидный файл выбран -> POST preview с overrides.mcpTools, видны имя, сводка и «Сбросить на базовый».
+  // 2. Валидный файл выбран -> POST /api/runs/preview с overrides.mcpTools, видны имя, сводка и «Сбросить на базовый».
   ctx.state.mcpTools = { name: 'tools-short.json', text: '{"tools":[]}' };
   calls = mockFetch({
+    'GET /api/baskets': () => baskets,
+    'GET /api/directory': () => dir,
     'GET /api/run-configs': () => configs,
-    'POST /api/run-configs/demo-check/preview': () => ({
+    'POST /api/runs/preview': () => ({
       ...basePreview,
       mcpOverride: {
         name: 'tools-short.json',
@@ -86,8 +99,8 @@ test('setup.js: базовый режим, выбор валидного фай�
     }),
   });
   const htmlValid = String(await mod.render(ctx));
-  const postCall = calls.find((c) => c.method === 'POST' && c.url === '/api/run-configs/demo-check/preview');
-  assert.ok(postCall, 'вызван POST preview');
+  const postCall = calls.find((c) => c.method === 'POST' && c.url === '/api/runs/preview');
+  assert.ok(postCall, 'вызван POST /api/runs/preview');
   assert.equal(postCall.body.overrides.mcpTools.name, 'tools-short.json');
   assert.match(htmlValid, /tools-short\.json/);
   assert.match(htmlValid, /Сбросить на базовый/);
@@ -96,8 +109,10 @@ test('setup.js: базовый режим, выбор валидного фай�
 
   // 3. Несовместимый файл -> ошибки, кнопка «Запустить прогон» disabled.
   mockFetch({
+    'GET /api/baskets': () => baskets,
+    'GET /api/directory': () => dir,
     'GET /api/run-configs': () => configs,
-    'POST /api/run-configs/demo-check/preview': () => ({
+    'POST /api/runs/preview': () => ({
       ...basePreview,
       ok: false,
       issues: [{ severity: 'error', file: 'tools-short.json', line: 12, field: 'tools[0].inputSchema.properties.id.type', reason: 'Инструмент «get_card_history»: изменился тип' }],

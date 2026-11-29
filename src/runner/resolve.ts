@@ -1,27 +1,33 @@
 // Полная конфигурация прогона до запуска (RUN-01, CFG-02, AG-03, MET-02):
 // разрешённые ссылки, совместимость агента, моделей и метрик, тестовый оператор, план команд. Ошибка — запуск недоступен.
-import type {
-  AgentDef,
-  BasketDef,
-  CaseDef,
-  ContractDef,
-  Issue,
-  Limits,
-  McpOverrideDiff,
-  McpToolsOverride,
-  MetricDef,
-  ModelDef,
-  Registry,
-  RunConfigDef,
-  SolutionDef,
+import YAML from 'yaml';
+import {
+  DEFAULT_LIMITS,
+  DEFAULT_RETRIES,
+  type AgentDef,
+  type BasketDef,
+  type BasketType,
+  type CaseDef,
+  type ContractDef,
+  type CuratorPolicy,
+  type Issue,
+  type Limits,
+  type McpOverrideDiff,
+  type McpToolsOverride,
+  type MetricDef,
+  type ModelDef,
+  type Registry,
+  type RunConfigDef,
+  type RunMode,
+  type SolutionDef,
 } from '../config/types.js';
 import { applyMcpToolsOverride, formatOverrideDiff } from '../config/contract-override.js';
 import { hasEnvRef, resolveEnvRefs } from '../config/loader.js';
 import type { Env } from '../env.js';
 import { checkAllowedHost } from '../agent/client.js';
 import { modelReadiness } from '../llm/provider.js';
-import { plural } from '../util/core.js';
-import { buildPlan, describePlan, type PlanStep } from './plan.js';
+import { plural, shortHash } from '../util/core.js';
+import { buildPlan, describePlan, effectiveMode, type PlanStep } from './plan.js';
 import { runInputs, type RunInputs } from './inputs.js';
 import { operatorsFromRecords, runStep, stepLabel, stepsAfter, type OperatorState } from './operators.js';
 import type { LineRecord, OperatorStep, RunRecord } from './types.js';
@@ -48,6 +54,8 @@ export interface MetricAvailability {
 export interface ResolvedRun {
   config: RunConfigDef;
   basket: BasketDef;
+  /** Действующий режим прогона (тип, curator, checking), определённый настройкой прогона и корзиной. */
+  mode: RunMode;
   items: ResolvedItem[];
   agent: AgentDef;
   /** Контракт инструментов на момент запуска: перечитывание настроек не меняет идущий прогон. Без контракта прогон не запускается. */
@@ -89,7 +97,78 @@ export interface RunOverrides {
   mcpTools?: McpToolsOverride;
 }
 
+/** Параметры прогона, переданные напрямую из интерфейса или API (без файла в config/runs/). */
+export interface RunSpecInput {
+  title?: string;
+  basket: string;
+  type?: BasketType;
+  curator?: Partial<CuratorPolicy>;
+  checking?: { confirmations?: 'approve' | 'operator' };
+  agent: string;
+  models: { operator: string | null; judge?: string | null };
+  metrics?: 'all' | string[];
+  limits?: Partial<Limits>;
+  repetitions?: number;
+  retries?: number;
+  startAt?: string | null;
+}
+
+/** Синтетический идентификатор файла прогона в snapshot/ для прогонов, созданных без файла в config/runs/. */
+export const UI_RUN_ID = 'ui-run';
+
+/** Собирает RunConfigDef с каноническим YAML для снимка из прямой спецификации интерфейса/API. */
+export function buildUiRunConfig(spec: RunSpecInput, reg: Registry): RunConfigDef {
+  const basket = reg.baskets.get(spec.basket) ?? null;
+  const mode = basket ? effectiveMode({ type: spec.type ?? null, curator: spec.curator ?? null, checking: spec.checking ?? null }, basket) : null;
+  const effectiveType: BasketType = mode?.type ?? spec.type ?? 'checking';
+  const baseTitle = (basket?.title ?? spec.basket).replace(/^(?:Проверка|Обучение)\s*[·:\-–—]\s*/i, '');
+  const title = (spec.title ?? '').trim() || `${effectiveType === 'training' ? 'Обучение' : 'Проверка'} · ${baseTitle}`;
+  const limits: Limits = { ...DEFAULT_LIMITS, ...(spec.limits ?? {}) };
+  const repetitions = spec.repetitions ?? 1;
+  const retries = spec.retries ?? DEFAULT_RETRIES;
+  const metrics = spec.metrics === 'all' || spec.metrics === undefined ? ['*'] : spec.metrics;
+  const startAt = spec.startAt ?? null;
+  const models = { operator: spec.models.operator ?? null, judge: spec.models.judge ?? null };
+  const docModels: Record<string, string> = {};
+  if (models.operator) docModels.operator = models.operator;
+  if (models.judge) docModels.judge = models.judge;
+  const doc: Record<string, unknown> = {
+    id: UI_RUN_ID,
+    title,
+    basket: spec.basket,
+    type: effectiveType,
+    ...(mode?.type === 'training' ? { curator: mode.curator } : mode?.type === 'checking' ? { checking: mode.checking } : {}),
+    agent: spec.agent,
+    models: docModels,
+    metrics: metrics.includes('*') ? 'all' : metrics,
+    limits,
+    repetitions,
+    retries,
+    ...(startAt ? { startAt } : {}),
+  };
+  const text = YAML.stringify(doc);
+  return {
+    id: UI_RUN_ID,
+    title,
+    basket: spec.basket,
+    type: effectiveType,
+    curator: mode?.type === 'training' ? mode.curator : spec.curator ?? null,
+    checking: mode?.type === 'checking' ? mode.checking : spec.checking ?? null,
+    agent: spec.agent,
+    models,
+    continueFrom: null,
+    metrics,
+    limits,
+    repetitions,
+    retries,
+    startAt,
+    origin: 'ui',
+    source: { file: `runs/${UI_RUN_ID}.yaml`, hash: shortHash(text), text },
+  };
+}
+
 const FINISHED = new Set(['completed', 'stopped']);
+const CONTINUABLE = new Set(['completed', 'stopped', 'running', 'queued']);
 
 /** operators — резервы и журнал тестовых операторов; без него история и занятость берутся из записей runs. */
 export function resolveRun(
@@ -100,13 +179,45 @@ export function resolveRun(
   runs: RunRecord[] = [],
   operators: OperatorState = operatorsFromRecords(runs),
 ): RunPreview {
-  const issues: Issue[] = [];
   const cfg = reg.runs.get(runId);
-  const empty: RunPreview = { ok: false, issues, resolved: null, plan: [], planText: [], metrics: [], inputs: { files: [], settings: [] }, involvedFiles: [], mcpOverride: null };
   if (!cfg) {
-    issues.push({ severity: 'error', file: `runs/${runId}.yaml`, reason: `Настройка прогона «${runId}» не найдена или не загрузилась`, action: 'Проверьте файл в runs/' });
-    return empty;
+    return {
+      ok: false,
+      issues: [{ severity: 'error', file: `runs/${runId}.yaml`, reason: `Настройка прогона «${runId}» не найдена или не загрузилась`, action: 'Проверьте файл в runs/' }],
+      resolved: null,
+      plan: [],
+      planText: [],
+      metrics: [],
+      inputs: { files: [], settings: [] },
+      involvedFiles: [],
+      mcpOverride: null,
+    };
   }
+  return resolveRunSpec(reg, env, cfg, overrides, runs, operators);
+}
+
+/** Предпросмотр и проверка прямой спецификации прогона без файла в config/runs/. */
+export function resolveRunInput(
+  reg: Registry,
+  env: Env,
+  spec: RunSpecInput,
+  overrides: RunOverrides = {},
+  runs: RunRecord[] = [],
+  operators: OperatorState = operatorsFromRecords(runs),
+): RunPreview {
+  return resolveRunSpec(reg, env, buildUiRunConfig(spec, reg), overrides, runs, operators);
+}
+
+/** Полное разрешение и проверка настройки прогона — как файловой, так и собранной в UI/API. */
+export function resolveRunSpec(
+  reg: Registry,
+  env: Env,
+  cfg: RunConfigDef,
+  overrides: RunOverrides = {},
+  runs: RunRecord[] = [],
+  operators: OperatorState = operatorsFromRecords(runs),
+): RunPreview {
+  const issues: Issue[] = [];
   const err = (file: string, reason: string, field?: string, action?: string) => issues.push({ severity: 'error', file, reason, field, action });
   const warn = (file: string, reason: string, field?: string) => issues.push({ severity: 'warning', file, reason, field });
   if (!reg.contract) err('contracts/tools.json', 'Контракт инструментов не загружен — агенту нечего отдать как MCP-сервер');
@@ -124,15 +235,21 @@ export function resolveRun(
   }
 
   const basket = reg.baskets.get(cfg.basket) ?? null;
+  if (!basket) err(cfg.source.file, `Корзина «${cfg.basket}» не найдена в baskets/`, 'basket');
+  const mode = basket ? effectiveMode(cfg, basket) : null;
   const agent = reg.agents.get(cfg.agent) ?? null;
-  const plan = basket ? buildPlan(basket) : [];
+  if (!agent) err(cfg.source.file, `Агент «${cfg.agent}» не найден в agents/`, 'agent');
+  if (cfg.startAt && Number.isNaN(Date.parse(cfg.startAt))) err(cfg.source.file, 'startAt — не дата и время ISO 8601', 'startAt');
+  const plan = basket && mode ? buildPlan(basket, mode) : [];
 
-  // Элементы корзины с решениями и кейсами.
+  // Элементы корзины с решениями и кейсами. В проверяющем прогоне явные шаги curator пропускаются.
   const items: ResolvedItem[] = [];
   let pos = 0;
   for (const it of basket?.items ?? []) {
     if (it.kind === 'curator') {
-      items.push({ index: it.index, kind: 'curator', pos: null, solution: null, caseDef: null, limits: cfg.limits, note: it.note });
+      if (mode?.type === 'training') {
+        items.push({ index: it.index, kind: 'curator', pos: null, solution: null, caseDef: null, limits: cfg.limits, note: it.note });
+      }
       continue;
     }
     pos++;
@@ -154,8 +271,16 @@ export function resolveRun(
   const models = { operator: pick('operator'), judge: pick('judge') };
   if (!cfg.models.operator) err(cfg.source.file, 'Не выбрана модель LLM-оператора: автоматическое решение кейсов невозможно', 'models.operator');
   for (const role of ['operator', 'judge'] as const) {
+    const mid = cfg.models[role];
+    if (!mid) continue;
     const m = models[role];
-    if (!m) continue;
+    if (!m) {
+      err(cfg.source.file, `Модель «${mid}» не найдена в models/`, `models.${role}`);
+      continue;
+    }
+    if (!m.roles.includes(role)) {
+      err(cfg.source.file, `Модель «${mid}» не предназначена для роли «${role}»`, `models.${role}`, `Добавьте роль в ${m.source.file} или выберите другую модель`);
+    }
     const r = modelReadiness(m, env.raw);
     if (r) err(m.source.file, `Модель ${role === 'operator' ? 'оператора' : 'оценки'} «${m.id}»: ${r}`, 'model', 'Задайте переменные окружения или выберите другую модель');
   }
@@ -173,10 +298,10 @@ export function resolveRun(
       if (hasEnvRef(v) && resolveEnvRefs(v, env.raw).missing.length) err(agent.source.file, `Не задан секрет для заголовка ${k}`, `request.headers.${k}`, 'Задайте переменную окружения');
     }
     if (agent.response.mode !== 'sync') err(agent.source.file, `Тип ответа «${agent.response.mode}» не поддержан`, 'response.mode');
-    if (basket?.type === 'training') {
-      if (!agent.commands.capture.trim()) err(agent.source.file, 'Подключение не поддерживает /case-capture, а корзина обучающая', 'commands.capture');
+    if (mode?.type === 'training') {
+      if (!agent.commands.capture.trim()) err(agent.source.file, 'Подключение не поддерживает /case-capture, а прогон обучающий', 'commands.capture');
       // Проходы — по плану: явный шаг curator выполняется и без блока curator.
-      if (plan.some((s) => s.kind === 'curator') && !agent.commands.curator.trim()) err(agent.source.file, 'Подключение не поддерживает /skill-curator, а корзина его запускает', 'commands.curator');
+      if (plan.some((s) => s.kind === 'curator') && !agent.commands.curator.trim()) err(agent.source.file, 'Подключение не поддерживает /skill-curator, а прогон его запускает', 'commands.curator');
     }
     if (!agent.commands.reset.trim()) err(agent.source.file, '/reset обязателен перед каждым кейсом, а команда не задана', 'commands.reset');
     if (agent.mcp.contract !== contract?.source.file) err(agent.source.file, `Подключение ожидает контракт ${agent.mcp.contract}, загружен ${contract?.source.file ?? '—'}`, 'mcp.contract');
@@ -191,19 +316,20 @@ export function resolveRun(
   if (want !== 'new') {
     const source =
       want === 'config'
-        ? (runs.filter((x) => x.configId === cfg.continueFrom && FINISHED.has(x.status)).sort((a, b) => b.id - a.id)[0] ?? null)
+        ? (runs.filter((x) => x.origin !== 'ui' && x.configId === cfg.continueFrom && FINISHED.has(x.status)).sort((a, b) => b.id - a.id)[0] ?? null)
         : (runs.find((x) => x.id === want) ?? null);
     if (!source) {
       if (want === 'config') err(cfg.source.file, `Нет завершённого прогона «${cfg.continueFrom}»: продолжать не на ком`, 'continueFrom', 'Сначала запустите его или выберите при запуске нового тестового оператора');
       else err(cfg.source.file, `Прогон #${want} для продолжения не найден`, 'continueFrom');
     } else {
       const lines = source.lines.slice(0, cfg.repetitions);
-      const busy = lines.map((l) => (l.senderId ? operators.holder(l.senderId) : null)).find(Boolean);
-      if (!FINISHED.has(source.status)) err(cfg.source.file, `Прогон #${source.id} не завершён: продолжить можно только завершённый или остановленный`, 'continueFrom');
+      // Постановка прогонов в очередь на одного оператора разрешена (они идут строго по одному); блокирует только активная ручная сессия.
+      const manualBusy = lines.map((l) => (l.senderId ? operators.manualHolder(l.senderId) : null)).find(Boolean);
+      if (!CONTINUABLE.has(source.status)) err(cfg.source.file, `Прогон #${source.id} упал: продолжить можно завершённый, остановленный, идущий или ожидающий в очереди`, 'continueFrom');
       else if (agent && source.settings.agent.id !== agent.id) err(cfg.source.file, `Оператор прогона #${source.id} работал с агентом «${source.settings.agent.id}»: его скиллы остались там`, 'continueFrom');
       else if (source.lines.length < cfg.repetitions) err(cfg.source.file, `В прогоне #${source.id} ${source.lines.length} ${plural(source.lines.length, 'линия', 'линии', 'линий')}, а повторений ${cfg.repetitions}: каждой линии нужен свой оператор`, 'repetitions');
       else if (lines.some((l) => !l.senderId)) err(cfg.source.file, `Линия прогона #${source.id} не начиналась — у неё нет тестового оператора`, 'continueFrom');
-      else if (busy) err(cfg.source.file, `Оператор прогона #${source.id} занят ${busy}`, 'continueFrom', 'Дождитесь завершения или выберите другого оператора');
+      else if (manualBusy) err(cfg.source.file, `Оператор прогона #${source.id} занят ${manualBusy}`, 'continueFrom', 'Дождитесь завершения ручной сессии или выберите другого оператора');
       else {
         // Журнал не знает оператора, если var восстановлен без operators.json и без прогонов, где тот начинал: история — как в выбранном прогоне.
         const known = (l: LineRecord): OperatorStep[] => {
@@ -222,15 +348,23 @@ export function resolveRun(
 
   // Метрики и доступность их источников (MET-02).
   const all = [...reg.metrics.values()];
+  for (const mid of cfg.metrics) {
+    if (mid !== '*' && !reg.metrics.has(mid)) err(cfg.source.file, `Метрика «${mid}» не найдена в metrics/`, 'metrics');
+  }
   const metrics = cfg.metrics.includes('*') ? all : cfg.metrics.map((id) => reg.metrics.get(id)).filter((m): m is MetricDef => !!m);
-  const availability = metrics.map((m) => availabilityOf(m, { basket, agent, models }));
+  const availability = metrics.map((m) => availabilityOf(m, { mode, agent, models }));
 
   // Кейсы и решения корзины.
   const disabledByOverride = mcpOverride ? new Set(mcpOverride.diff.disabled) : null;
   const warnedCases = new Set<string>();
+  const warnedFactsOnly = new Set<string>();
   for (const it of items) {
     if (it.kind !== 'solution') continue;
     if (!it.solution) continue;
+    if (mode?.type === 'training' && it.solution.operator.style === 'facts-only' && !warnedFactsOnly.has(it.solution.id)) {
+      warnedFactsOnly.add(it.solution.id);
+      warn(it.solution.source.file, `Решение «${it.solution.id}» рассчитано только на факты (style: facts-only) — в обучающем прогоне оператор может не давать поправок`, 'operator.style');
+    }
     if (!it.caseDef) continue;
     if (!it.caseDef.reference.criteria.length && cfg.models.judge) warn(it.caseDef.source.file, 'У кейса нет критериев ответа — LLM-оценка пропускается', 'reference.criteria');
     if (disabledByOverride?.size && !warnedCases.has(it.caseDef.id)) {
@@ -263,12 +397,13 @@ export function resolveRun(
   const files = new Set(inputs.files.map((f) => f.file));
   for (const i of reg.issues) if (files.has(i.file) && !issues.some((x) => x.file === i.file && x.reason === i.reason && x.field === i.field)) issues.push(i);
 
-  const ok = !issues.some((i) => i.severity === 'error') && !!basket && !!agent && items.every((i) => i.kind === 'curator' || (i.solution && i.caseDef));
+  const ok = !issues.some((i) => i.severity === 'error') && !!basket && !!mode && !!agent && items.every((i) => i.kind === 'curator' || (i.solution && i.caseDef));
   const resolved: ResolvedRun | null =
-    basket && agent
+    basket && mode && agent
       ? {
           config: cfg,
           basket,
+          mode,
           items,
           agent,
           contract,
@@ -283,15 +418,15 @@ export function resolveRun(
         }
       : null;
   const mcpOverrideView = mcpOverride ? { name: mcpOverride.name, diff: mcpOverride.diff, summary: formatOverrideDiff(mcpOverride.diff) } : null;
-  return { ok, issues, resolved, plan, planText: basket ? describePlan(basket, plan) : [], metrics: availability, inputs, involvedFiles: [...files].sort(), mcpOverride: mcpOverrideView };
+  return { ok, issues, resolved, plan, planText: basket && mode ? describePlan(basket, plan, mode) : [], metrics: availability, inputs, involvedFiles: [...files].sort(), mcpOverride: mcpOverrideView };
 }
 
 function availabilityOf(
   m: MetricDef,
-  ctx: { basket: BasketDef | null; agent: AgentDef | null; models: ResolvedRun['models'] },
+  ctx: { mode: RunMode | null; agent: AgentDef | null; models: ResolvedRun['models'] },
 ): MetricAvailability {
   const base = { id: m.id, title: m.title, builtin: m.builtin };
-  const checking = ctx.basket?.type === 'checking';
+  const checking = ctx.mode?.type === 'checking';
   switch (m.builtin) {
     case 'action-checks':
       return { ...base, available: true, source: 'журнал инструментов', reason: '' };

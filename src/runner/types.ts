@@ -134,6 +134,8 @@ export interface LineRecord {
 export interface RunRecord {
   id: number;
   key: string;
+  /** Происхождение прогона: файл в config/runs/ (по умолчанию) или прямой запуск из интерфейса/API. */
+  origin?: 'config' | 'ui';
   configId: string;
   configFile: string;
   configHash: string;

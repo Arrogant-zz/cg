@@ -140,29 +140,33 @@ export const solutionSchema = {
   additionalProperties: false,
 } as const;
 
+const curatorSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    every: { type: 'integer', minimum: 0, maximum: 1000 },
+    final: { type: 'boolean' },
+    resetBefore: { type: 'boolean' },
+  },
+  additionalProperties: false,
+} as const;
+
+const checkingSchema = {
+  type: 'object',
+  properties: { confirmations: { enum: ['approve', 'operator'] } },
+  additionalProperties: false,
+} as const;
+
 export const basketSchema = {
   type: 'object',
-  required: ['id', 'title', 'type', 'items'],
+  required: ['id', 'title', 'items'],
   properties: {
     id,
     title: str,
     type: { enum: ['training', 'checking'] },
     description: str,
-    curator: {
-      type: 'object',
-      properties: {
-        enabled: { type: 'boolean' },
-        every: { type: 'integer', minimum: 0, maximum: 1000 },
-        final: { type: 'boolean' },
-        resetBefore: { type: 'boolean' },
-      },
-      additionalProperties: false,
-    },
-    checking: {
-      type: 'object',
-      properties: { confirmations: { enum: ['approve', 'operator'] } },
-      additionalProperties: false,
-    },
+    curator: curatorSchema,
+    checking: checkingSchema,
     items: {
       type: 'array',
       minItems: 1,
@@ -333,6 +337,9 @@ export const runSchema = {
     id,
     title: str,
     basket: id,
+    type: { enum: ['training', 'checking'] },
+    curator: curatorSchema,
+    checking: checkingSchema,
     agent: id,
     models: {
       type: 'object',

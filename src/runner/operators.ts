@@ -32,6 +32,8 @@ export interface OperatorState {
   history(senderId: string): OperatorStep[];
   /** Кем оператор занят сейчас: «прогоном #12», «ручной сессией m-0003»; null — свободен. */
   holder(senderId: string): string | null;
+  /** Занят ли оператор активной ручной сессией (для проверки постановки прогона в очередь); null — свободен от ручной сессии. */
+  manualHolder(senderId: string): string | null;
 }
 
 /** Сливает последовательность в историю, сохраняя порядок обеих: недостающий шаг встаёт после последнего найденного. */
@@ -82,6 +84,10 @@ export function operatorsFromRecords(runs: RunRecord[], sessions: ManualRecord[]
       const s = sessions.find((x) => x.status === 'active' && x.senderId === id);
       return s ? `ручной сессией ${s.key}` : null;
     },
+    manualHolder: (id) => {
+      const s = sessions.find((x) => x.status === 'active' && x.senderId === id);
+      return s ? `ручной сессией ${s.key}` : null;
+    },
   };
 }
 
@@ -93,9 +99,11 @@ export class OperatorHold {
     readonly kind: 'run' | 'manual',
     /** Кем занят оператор — для сообщения «Тестовый оператор занят …». */
     public label: string,
+    /** true — прогон может встать в очередь за другим прогоном на том же операторе (прогоны идут строго по одному). */
+    readonly allowRunQueue = false,
   ) {}
 
-  /** Ещё один оператор под тот же резерв — например, новый оператор линии при её старте. */
+  /** Ещё один оператор под тот же резерв — например, новый оператор линии. */
   add(senderId: string): void {
     this.operators.take(this, [senderId]);
   }
@@ -106,7 +114,7 @@ export class OperatorHold {
 }
 
 export class TestOperators implements OperatorState {
-  private holds = new Map<string, OperatorHold>();
+  private holds = new Map<string, Set<OperatorHold>>();
   private ledger = new Map<string, OperatorStep[]>();
   /** Журнал на диске не загрузился — новее этой версии ClawGym или повреждён: он не перезаписывается, история ведётся в памяти. */
   private readOnly = false;
@@ -126,30 +134,55 @@ export class TestOperators implements OperatorState {
     if (mergeRecords(this.ledger, runs, sessions)) this.save();
   }
 
-  /** Резерв до первого await: проверка и занятие — один синхронный шаг. Занят другим — 409, и ничего не резервируется. */
-  reserve(senderIds: string[], kind: OperatorHold['kind'], label: string): OperatorHold {
-    const hold = new OperatorHold(this, kind, label);
+  /** Резерв до первого await: проверка и занятие — один синхронный шаг. Занят несовместимым держателем — 409, и ничего не резервируется. */
+  reserve(senderIds: string[], kind: OperatorHold['kind'], label: string, opts: { allowRunQueue?: boolean } = {}): OperatorHold {
+    const hold = new OperatorHold(this, kind, label, !!opts.allowRunQueue);
     this.take(hold, senderIds);
     return hold;
   }
 
   /** Для OperatorHold: под резерв уходят все операторы или ни одного. */
   take(hold: OperatorHold, senderIds: string[]): void {
-    const busy = senderIds.map((id) => this.holds.get(id)).find((h) => h && h !== hold);
-    if (busy) throw new HttpError(409, `Тестовый оператор занят ${busy.label}: ${busy.kind === 'run' ? 'дождитесь его завершения' : 'завершите её'}`);
     for (const id of senderIds) {
-      this.holds.set(id, hold);
+      const set = this.holds.get(id);
+      if (!set) continue;
+      for (const other of set) {
+        if (other === hold) continue;
+        // Несколько прогонов могут стоять в очереди на одном операторе (выполняются строго по одному),
+        // но ручная сессия и дозапуск всегда исключительны.
+        if (hold.kind === 'run' && hold.allowRunQueue && other.kind === 'run') continue;
+        throw new HttpError(409, `Тестовый оператор занят ${other.label}: ${other.kind === 'run' ? 'дождитесь его завершения' : 'завершите её'}`);
+      }
+    }
+    for (const id of senderIds) {
+      let set = this.holds.get(id);
+      if (!set) this.holds.set(id, (set = new Set()));
+      set.add(hold);
       hold.ids.add(id);
     }
   }
 
   free(hold: OperatorHold): void {
-    for (const id of hold.ids) if (this.holds.get(id) === hold) this.holds.delete(id);
+    for (const id of hold.ids) {
+      const set = this.holds.get(id);
+      if (!set) continue;
+      set.delete(hold);
+      if (!set.size) this.holds.delete(id);
+    }
     hold.ids.clear();
   }
 
   holder(senderId: string): string | null {
-    return this.holds.get(senderId)?.label ?? null;
+    const set = this.holds.get(senderId);
+    if (!set?.size) return null;
+    return set.values().next().value?.label ?? null;
+  }
+
+  manualHolder(senderId: string): string | null {
+    const set = this.holds.get(senderId);
+    if (!set?.size) return null;
+    for (const h of set) if (h.kind === 'manual') return h.label;
+    return null;
   }
 
   history(senderId: string): OperatorStep[] {

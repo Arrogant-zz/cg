@@ -26,7 +26,15 @@ export interface CompareRow {
 export function operatorLabel(r: RunRecord): string {
   if (r.settings.legacySkillset) return r.settings.legacySkillset;
   const h = r.lines[0]?.history ?? [];
-  if (!h.length) return 'новый · стартовые скиллы сборки';
+  const t = r.settings.testOperator;
+  if (r.status === 'queued' && t?.mode === 'continue' && !h.some((s) => s.kind === 'run' && s.run === t.run)) {
+    const pending = `#${t.run} ${t.type === 'training' ? 'обучение' : 'проверка'}`;
+    return `после ${[...h.map(stepLabel), pending].join(' → ')}`;
+  }
+  if (!h.length) {
+    if (t?.mode === 'continue') return `после #${t.run} ${t.type === 'training' ? 'обучение' : 'проверка'}`;
+    return 'новый · стартовые скиллы сборки';
+  }
   return `после ${h.map(stepLabel).join(' → ')}`;
 }
 
@@ -119,6 +127,7 @@ function rowsByInputs(a: RunRecord, b: RunRecord, contracts?: { a?: string | nul
 
   const rows: CompareRow[] = [
     row('basket', 'Корзина', 'basket', (r) => `${r.settings.basket.id} @${r.settings.basket.hash}`),
+    { key: 'mode', title: 'Режим прогона', a: modeLabel(a), b: modeLabel(b), same: modeKey(a) === modeKey(b) },
     row('cases', 'Кейсы и решения', 'cases', solutions),
     row('agent', 'Агент · сборка и модель', 'agent', agentLabel),
     row('models', 'Модели оператора и оценки', 'models', modelsLabel),
@@ -152,6 +161,7 @@ function casesHash(r: RunRecord): string {
 function legacyRows(a: RunRecord, b: RunRecord): CompareRow[] {
   return [
     { key: 'basket', title: 'Корзина', a: `${a.settings.basket.id} @${a.settings.basket.hash}`, b: `${b.settings.basket.id} @${b.settings.basket.hash}`, same: a.settings.basket.id === b.settings.basket.id && a.settings.basket.hash === b.settings.basket.hash },
+    { key: 'mode', title: 'Режим прогона', a: modeLabel(a), b: modeLabel(b), same: modeKey(a) === modeKey(b) },
     { key: 'cases', title: 'Кейсы и решения', a: `${a.settings.basket.items} · по снимку`, b: `${b.settings.basket.items} · ${casesHash(a) === casesHash(b) ? 'снимки совпадают' : 'снимки различаются'}`, same: casesHash(a) === casesHash(b) },
     { key: 'agent', title: 'Агент · сборка и модель', a: agentLabel(a), b: agentLabel(b), same: a.settings.agent.id === b.settings.agent.id && a.settings.agent.hash === b.settings.agent.hash && agentLabel(a) === agentLabel(b) },
     {
@@ -252,6 +262,31 @@ export function compareRuns(a: RunRecord, b: RunRecord, contracts?: { a?: string
 // Параметры входят в определение: другие веса M2 или правило дубликатов F1 — другая метрика.
 function metricsKey(r: RunRecord): string {
   return r.settings.metrics.map((m) => `${m.id}:${m.builtin}:${m.version}:${stableStringify(m.params ?? {})}`).join(',');
+}
+/** Действующий режим прогона для сопоставимости: одна и та же корзина может запускаться в разных режимах. */
+function modeLabel(r: RunRecord): string {
+  const b = r.settings.basket;
+  const type = r.type ?? b?.type ?? 'checking';
+  if (type === 'checking') {
+    const conf = b?.checking?.confirmations ?? 'approve';
+    return `проверка · подтверждения: ${conf === 'operator' ? 'LLM-оператор' : 'авто'}`;
+  }
+  const c = b?.curator;
+  if (!c || (!c.enabled && !c.every && !c.final)) return 'обучение · без периодического curator';
+  const parts: string[] = [];
+  if (c.enabled && c.every > 0) parts.push(`каждые ${c.every}`);
+  if (c.enabled && c.final) parts.push('финальный');
+  if (!c.enabled) parts.push('выключен');
+  if (c.enabled && c.resetBefore === false) parts.push('без /reset');
+  return `обучение · curator: ${parts.join(', ') || 'выключен'}`;
+}
+function modeKey(r: RunRecord): string {
+  const b = r.settings.basket;
+  const type = r.type ?? b?.type ?? 'checking';
+  if (type === 'checking') return `checking:${b?.checking?.confirmations ?? 'approve'}`;
+  const c = b?.curator;
+  const en = !!c?.enabled;
+  return `training:${en}:${en ? (c?.every ?? 0) : 0}:${en ? !!c?.final : false}:${c?.resetBefore !== false}`;
 }
 /** Версия общей подсказки оператора — первой, за ней подсказка конца хода в проверке: в прежних записях её нет. */
 function promptsLabel(r: RunRecord): string {

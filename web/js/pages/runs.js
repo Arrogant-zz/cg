@@ -14,12 +14,14 @@ function linesProgress(lines) {
   return `Готово ${cells.filter((c) => DONE.has(c)).length} из ${cells.length} · повторений ${lines.length}`;
 }
 
+const runSource = (r) => r.configFile || `корзина ${r.basketId ?? '—'} · из интерфейса`;
+
 function runningCard(r) {
   const p = r.progress;
   const phase = p.phase ? ` · ${p.phase}` : '';
   return html`<article class="card p24" style="display: flex; flex-direction: column; gap: 18px">
 <div class="row" style="justify-content: space-between">${typeBadge(r.type)}${runStatus(r, r.startedAt ? fmtDur(since(r.startedAt)) : '')}</div>
-<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${r.configFile}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
+<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${runSource(r)}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
 <div class="col" style="gap: 8px">
 ${lineBars(r.bars)}
 <span class="sm t2">${r.bars.length > 1 ? linesProgress(r.bars) : `${p.pos ? `Решение ${p.pos} из ${p.total}` : `Готово ${p.done} из ${p.total}`}${phase}`}</span>
@@ -35,8 +37,9 @@ ${lineBars(r.bars)}
 function queuedCard(r, ahead) {
   return html`<article class="soft p24" style="display: flex; flex-direction: column; gap: 18px">
 <div class="row" style="justify-content: space-between">${typeBadge(r.type)}<span class="st"><span class="dot queue"></span>В очереди${r.startAt ? ` · старт ${fmtDate(r.startAt)}` : ''}</span></div>
-<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${r.configFile}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
+<div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${runSource(r)}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
 <span class="sm t2">${ahead.length ? `Начнётся после ${ahead.map((x) => `#${x.id}`).join(', ')} · ` : 'Ждёт свободную сессию агента · '}${r.progress.total} ${plural(r.progress.total, 'решение', 'решения', 'решений')}${r.type === 'checking' ? ' · capture и curator выключены' : ''}</span>
+<span class="cap">Тестовый оператор: ${r.testOperator}</span>
 <div class="row" style="margin-top: auto"><button class="btn ghost" type="button" style="margin-left: -18px" data-action="stop" data-id="${r.id}">Убрать из очереди</button></div>
 </article>`;
 }
@@ -106,7 +109,7 @@ export async function render() {
 </header>
 <section class="sec" aria-labelledby="now-h">
 <div class="sec-h"><h2 class="h2" id="now-h">Сейчас на стенде</h2><span class="cap">В одной сессии агента — один диалог за раз</span></div>
-${now.length ? html`<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); gap: 16px">${now}</div>` : html`<div class="empty">Сейчас на стенде ничего не выполняется. Запустите прогон из файла в runs/ или пройдите кейс вручную.</div>`}
+${now.length ? html`<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); gap: 16px">${now}</div>` : html`<div class="empty">Сейчас на стенде ничего не выполняется. Соберите и запустите прогон или пройдите кейс вручную.</div>`}
 </section>
 <section class="sec" aria-labelledby="done-h">
 <div class="sec-h"><h2 class="h2" id="done-h">Завершённые</h2>${pair ? html`<a class="btn" href="/compare?a=${pair[0].id}&b=${pair[1].id}">${icon('compare')}Сравнить #${pair[0].id} и #${pair[1].id}</a>` : ''}</div>
@@ -115,7 +118,7 @@ ${done.length
 <thead><tr><th>Прогон</th><th>Тип</th><th>Тестовый оператор</th><th title="${SCORE_HINT}">Балл</th><th>Успех среди оценённых</th><th>Вне оценки</th><th class="r">Завершён</th><th aria-label="Удаление"></th></tr></thead>
 <tbody>${done.map(
         (r) => html`<tr>
-<td><a class="rl" href="/runs/${r.id}">#${r.id} ${r.title}</a><div class="cap mono">${r.configFile}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</div></td>
+<td><a class="rl" href="/runs/${r.id}">#${r.id} ${r.title}</a><div class="cap mono">${runSource(r)}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</div></td>
 <td>${typeBadge(r.type)}</td>
 <td class="t2">${r.testOperator}</td>
 <td>${scoreCell(r)}</td>

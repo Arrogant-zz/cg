@@ -115,6 +115,15 @@ test('разбор кейса: строка «Напоминания стенд�
 // ---------------------------------------------------------------- запуск прогона
 
 function previewApi(type: Kind, runLimits: Record<string, number> = limits) {
+  const basket = { id: 'basket', title: 'Корзина', type, hasCurator: type === 'training', hasExplicitCurator: false, curator: { enabled: type === 'training', every: 0, final: type === 'training', resetBefore: true }, checking: { confirmations: 'approve' }, file: 'baskets/basket.yaml', items: 4, cases: 3, errors: 0, warnings: 0 };
+  const dir = {
+    agents: [{ id: 'fake-agent', title: 'fake-agent', file: 'agents/fake-agent.yaml', build: null, model: null, health: null }],
+    models: [
+      { id: 'fake-operator', title: 'fake-operator', roles: ['operator'], provider: 'gigachat-v1' },
+      { id: 'fake-judge', title: 'fake-judge', roles: ['judge'], provider: 'gigachat-v1' },
+    ],
+    metrics: [],
+  };
   const config = { id: 'demo', title: 'Прогон', file: 'runs/demo.yaml', basket: { id: 'basket', title: 'Корзина', type, items: 4 }, agent: 'fake-agent', continueFrom: null, testOperator: 'новый тестовый оператор', ok: true, errors: 0, warnings: 0, lastRun: null };
   const preview = {
     ok: true,
@@ -132,6 +141,7 @@ function previewApi(type: Kind, runLimits: Record<string, number> = limits) {
       title: 'Прогон',
       file: 'runs/demo.yaml',
       basket: { id: 'basket', title: 'Корзина', type, file: 'baskets/basket.yaml', items: 4, cases: 3 },
+      mode: { type, curator: basket.curator, checking: basket.checking },
       agent: { id: 'fake-agent', title: 'fake-agent', file: 'agents/fake-agent.yaml', commands: { reset: '/reset', capture: '/case-capture request_ref={{taskId}}', curator: '/skill-curator' }, build: null, model: null },
       testOperator: { mode: 'new' },
       operator: { id: 'fake-operator', title: 'fake-operator', provider: 'gigachat-v1' },
@@ -139,22 +149,24 @@ function previewApi(type: Kind, runLimits: Record<string, number> = limits) {
       items: [],
       limits: runLimits,
       repetitions: 1,
+      retries: 1,
       startAt: null,
     },
   };
-  return { '/api/run-configs': [config], '/api/run-configs/demo/preview': preview };
+  return { '/api/baskets': [basket], '/api/directory': dir, '/api/run-configs': [config], '/api/run-configs/demo/preview': preview, '/api/runs/preview': preview };
 }
 
-test('запуск прогона: лимит напоминаний в строке лимитов — только у проверяющей корзины', async () => {
-  const cfg = (markup: string) => /<div class="cfg"><span class="t3">Лимиты<\/span>[\s\S]*?<\/div>/.exec(markup)![0];
-  const checking = cfg(await page('setup.js', previewApi('checking')));
+test('запуск прогона: лимит напоминаний в строке лимитов — только у проверяющего режима', async () => {
+  const cfg = (markup: string) => /<div class="cfg"><span class="t3">Лимиты кейса<\/span>[\s\S]*?<\/div>\s*<span class="cap">Лимиты решения/.exec(markup)![0];
+  const checking = cfg(await page('setup.js', previewApi('checking'), [], 'config=demo'));
   assert.match(checking, /20 ходов · 15 мин на кейс · 30 запросов оператора · <span class="tip" title="[^"]*">2 напоминания без действий<\/span><\/span>/);
-  const training = cfg(await page('setup.js', previewApi('training')));
+  assert.match(checking, /data-key="maxReminders"/);
+  const training = cfg(await page('setup.js', previewApi('training'), [], 'config=demo'));
   assert.match(training, /<span>20 ходов · 15 мин на кейс · 30 запросов оператора<\/span>/);
-  assert.doesNotMatch(training, /напоминани/, 'в обучении лимит напоминаний не действует');
-  // Склонение и запись без лимита.
-  assert.match(cfg(await page('setup.js', previewApi('checking', { ...limits, maxReminders: 5 }))), />5 напоминаний без действий</);
-  assert.match(cfg(await page('setup.js', previewApi('checking', { ...limits, maxReminders: 1 }))), />1 напоминание без действий</);
+  assert.doesNotMatch(training, /напоминани|maxReminders/i, 'в обучении лимит напоминаний не действует');
+  // Склонение при разных значениях лимита.
+  assert.match(cfg(await page('setup.js', previewApi('checking', { ...limits, maxReminders: 5 }), [], 'config=demo')), />5 напоминаний без действий</);
+  assert.match(cfg(await page('setup.js', previewApi('checking', { ...limits, maxReminders: 1 }), [], 'config=demo')), />1 напоминание без действий</);
 });
 
 // ---------------------------------------------------------------- ход прогона

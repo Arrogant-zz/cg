@@ -7,7 +7,8 @@ import { buildZip } from '../util/zip.js';
 import { compareRuns } from '../results/compare.js';
 import { isExecName, runKey } from '../results/store.js';
 import * as v from './views.js';
-import type { RunOverrides } from '../runner/resolve.js';
+import type { RunOverrides, RunSpecInput } from '../runner/resolve.js';
+import type { BasketType, CuratorPolicy, Limits } from '../config/types.js';
 
 /** Номер прогона или сессии — только цифры в пределах безопасного целого: Number() принял бы «1e0» и «0x1» и округлил бы большое число. */
 const num = (s: string) => {
@@ -65,6 +66,92 @@ function overridesOf(raw: unknown): RunOverrides {
   return out;
 }
 
+const SPEC_KEYS = ['basket', 'type', 'curator', 'checking', 'agent', 'models', 'title', 'metrics', 'limits', 'repetitions', 'retries', 'startAt'] as const;
+const hasSpecFields = (b: Record<string, unknown>) => SPEC_KEYS.some((k) => b[k] !== undefined);
+
+const intInRange = (val: unknown, min: number, max: number, name: string): number => {
+  if (typeof val !== 'number' || !Number.isInteger(val) || val < min || val > max) {
+    throw new HttpError(400, `${name} — целое число от ${min} до ${max}`);
+  }
+  return val;
+};
+
+/** Разбор и проверка типов прямой спецификации прогона (без файла в config/runs/). */
+function parseRunSpec(b: Record<string, unknown>): RunSpecInput {
+  if (typeof b.basket !== 'string' || !b.basket.trim()) throw new HttpError(400, 'Нужно поле basket — идентификатор корзины');
+  if (typeof b.agent !== 'string' || !b.agent.trim()) throw new HttpError(400, 'Нужно поле agent — идентификатор агента');
+  if (!isPlainObject(b.models)) throw new HttpError(400, 'Нужно поле models — объект { operator, judge? }');
+  const readModel = (val: unknown, name: string): string | null => {
+    if (val === undefined || val === null || val === '') return null;
+    if (typeof val !== 'string') throw new HttpError(400, `models.${name} — строка или null`);
+    return val.trim() || null;
+  };
+  const out: RunSpecInput = {
+    basket: b.basket.trim(),
+    agent: b.agent.trim(),
+    models: { operator: readModel(b.models.operator, 'operator'), judge: readModel(b.models.judge, 'judge') },
+  };
+  if (b.title !== undefined && b.title !== null) {
+    if (typeof b.title !== 'string') throw new HttpError(400, 'title должен быть строкой');
+    out.title = b.title;
+  }
+  if (b.type !== undefined && b.type !== null && b.type !== '') {
+    if (b.type !== 'training' && b.type !== 'checking') throw new HttpError(400, 'type — training или checking');
+    out.type = b.type as BasketType;
+  }
+  if (b.curator !== undefined && b.curator !== null) {
+    if (!isPlainObject(b.curator)) throw new HttpError(400, 'curator должен быть объектом');
+    const c: Partial<CuratorPolicy> = {};
+    for (const [k, val] of Object.entries(b.curator)) {
+      if (k === 'enabled' || k === 'final' || k === 'resetBefore') {
+        if (typeof val !== 'boolean') throw new HttpError(400, `curator.${k} — логическое значение`);
+        c[k] = val;
+      } else if (k === 'every') {
+        c.every = intInRange(val, 0, 1000, 'curator.every');
+      } else {
+        throw new HttpError(400, `Неизвестное поле curator.${k}`);
+      }
+    }
+    out.curator = c;
+  }
+  if (b.checking !== undefined && b.checking !== null) {
+    if (!isPlainObject(b.checking)) throw new HttpError(400, 'checking должен быть объектом');
+    const ch: { confirmations?: 'approve' | 'operator' } = {};
+    for (const [k, val] of Object.entries(b.checking)) {
+      if (k === 'confirmations') {
+        if (val !== 'approve' && val !== 'operator') throw new HttpError(400, 'checking.confirmations — approve или operator');
+        ch.confirmations = val;
+      } else {
+        throw new HttpError(400, `Неизвестное поле checking.${k}`);
+      }
+    }
+    out.checking = ch;
+  }
+  if (b.metrics !== undefined && b.metrics !== null) {
+    if (b.metrics === 'all') out.metrics = 'all';
+    else if (Array.isArray(b.metrics) && b.metrics.every((x) => typeof x === 'string' && x.trim().length > 0)) out.metrics = (b.metrics as string[]).map((x) => x.trim());
+    else throw new HttpError(400, 'metrics — "all" или список непустых строк');
+  }
+  if (b.limits !== undefined && b.limits !== null) {
+    if (!isPlainObject(b.limits)) throw new HttpError(400, 'limits должен быть объектом');
+    const lim: Partial<Limits> = {};
+    const ranges: Record<keyof Limits, [number, number]> = { maxTurns: [1, 500], maxDurationSec: [10, 86400], maxOperatorCalls: [1, 1000], maxReminders: [1, 20] };
+    for (const [k, val] of Object.entries(b.limits)) {
+      if (!(k in ranges)) throw new HttpError(400, `Неизвестное поле limits.${k}`);
+      const [lo, hi] = ranges[k as keyof Limits];
+      lim[k as keyof Limits] = intInRange(val, lo, hi, `limits.${k}`);
+    }
+    out.limits = lim;
+  }
+  if (b.repetitions !== undefined && b.repetitions !== null) out.repetitions = intInRange(b.repetitions, 1, 10, 'repetitions');
+  if (b.retries !== undefined && b.retries !== null) out.retries = intInRange(b.retries, 0, 3, 'retries');
+  if (b.startAt !== undefined && b.startAt !== null && b.startAt !== '') {
+    if (typeof b.startAt !== 'string') throw new HttpError(400, 'startAt — строка даты и времени ISO 8601');
+    out.startAt = b.startAt.trim();
+  }
+  return out;
+}
+
 export function buildRoutes(app: App): Router {
   const r = new Router();
 
@@ -96,10 +183,27 @@ export function buildRoutes(app: App): Router {
       .filter((s) => s.status === 'active')
       .map((s) => ({ ...s, execution: { pending: app.manual.liveExec(s.id)?.pendingList() ?? [] } })),
   }));
+  r.post('/api/runs/preview', async ({ body }) => {
+    const b = await body();
+    const overrides = overridesOf(b.overrides ?? {});
+    if (b.config !== undefined && b.config !== null && b.config !== '') {
+      if (typeof b.config !== 'string') throw new HttpError(400, 'config должен быть строкой');
+      if (hasSpecFields(b)) throw new HttpError(400, 'Укажите либо config, либо прямые параметры прогона (basket, agent, models)');
+      return v.preview(app, b.config, overrides);
+    }
+    return v.previewSpec(app, parseRunSpec(b), overrides);
+  });
   r.post('/api/runs', async ({ body }) => {
     const b = await body();
-    if (!b.config) throw new HttpError(400, 'Нужно поле config — идентификатор файла в runs/');
-    const run = await app.runs.create(String(b.config), overridesOf(b.overrides ?? {}));
+    const overrides = overridesOf(b.overrides ?? {});
+    if (b.config !== undefined && b.config !== null && b.config !== '') {
+      if (typeof b.config !== 'string') throw new HttpError(400, 'config должен быть строкой');
+      if (hasSpecFields(b)) throw new HttpError(400, 'Укажите либо config, либо прямые параметры прогона (basket, agent, models)');
+      const run = await app.runs.create(b.config, overrides);
+      return v.runListItem(run);
+    }
+    if (!hasSpecFields(b)) throw new HttpError(400, 'Нужно поле config или параметры прогона (basket, agent, models)');
+    const run = await app.runs.createSpec(parseRunSpec(b), overrides);
     return v.runListItem(run);
   });
   r.get('/api/runs/:id', async ({ params }) => {

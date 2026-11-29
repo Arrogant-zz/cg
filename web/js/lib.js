@@ -205,6 +205,7 @@ export async function removeSession({ id, key, caseId, caseTitle }) {
 }
 
 export function toast(text, bad = false) {
+  if (typeof document === 'undefined') return;
   const el = document.createElement('div');
   el.className = `toast${bad ? ' bad' : ''}`;
   el.textContent = text;
@@ -217,7 +218,9 @@ export function toast(text, bad = false) {
 export const typeBadge = (type, small = false) =>
   type === 'checking'
     ? html`<span class="type check"${raw(small ? ' style="min-height: 22px"' : '')}><span class="ring"></span>Проверяющая</span>`
-    : html`<span class="type train"${raw(small ? ' style="min-height: 22px"' : '')}><span class="ball"></span>Обучающая</span>`;
+    : type === 'training'
+      ? html`<span class="type train"${raw(small ? ' style="min-height: 22px"' : '')}><span class="ball"></span>Обучающая</span>`
+      : html`<span class="type uni"${raw(small ? ' style="min-height: 22px"' : '')}><span class="ring"></span>Универсальная</span>`;
 
 const RUN_STATUS = {
   queued: ['queue', 'В очереди'],
