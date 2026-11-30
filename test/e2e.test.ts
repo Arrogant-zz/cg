@@ -57,8 +57,8 @@ test('обучение на новом операторе: reset перед ка
   const texts = s.agentRequests.filter((r) => r.sender === line.senderId).map((r) => r.text.split('\n')[0]);
   const firstStart = texts.findIndex((t) => t.startsWith('Новое обращение'));
   assert.equal(texts[firstStart - 1], '/reset');
-  assert.equal(texts.filter((t) => t.startsWith('/case-capture')).length, 7);
-  assert.equal(texts.filter((t) => t === '/skill-curator').length, 4);
+  assert.equal(texts.filter((t) => t.startsWith('/skill:case-capture')).length, 7);
+  assert.equal(texts.filter((t) => t === '/skill:skill-curator').length, 4);
   // Блокировка суммы: скилл V1 ведёт к экспертизе, оператор отклоняет и объясняет; агент закрывает кейс ответом.
   const hold = cases[6];
   assert.equal(hold.case.id, 'card-hold-amount');
@@ -137,7 +137,7 @@ test('проверка до и после обучения: новый опер�
     assert.equal(r.status, 'completed', r.error ?? '');
     const l = r.lines[0];
     const sent = s.agentRequests.filter((x) => x.sender === l.senderId && Date.parse(x.ts) >= Date.parse(r.startedAt)).map((x) => x.text);
-    assert.ok(!sent.some((t) => t.startsWith('/case-capture') || t.startsWith('/skill-curator')), 'в проверке нет команд обучения');
+    assert.ok(!sent.some((t) => t.startsWith('/skill:case-capture') || t.startsWith('/skill:skill-curator') || t.startsWith('/case-capture') || t.startsWith('/skill-curator')), 'в проверке нет команд обучения');
     assert.equal(l.curatorPasses.length, 0);
     for (const i of l.items) assert.ok(!i.stats || i.stats.corrections === 0, 'в проверке нет поправок');
   }

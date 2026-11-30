@@ -80,8 +80,8 @@ const REGEX_ACTION = 'Исправьте выражение: ClawGym прове�
 
 export const DEFAULT_COMMANDS = {
   reset: '/reset',
-  capture: '/case-capture request_ref={{requestRef}} category={{topic}}',
-  curator: '/skill-curator',
+  capture: '/skill:case-capture request_ref={{taskId}} category={{topic}}',
+  curator: '/skill:skill-curator',
 };
 
 class Collector {

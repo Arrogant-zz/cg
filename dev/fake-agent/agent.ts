@@ -1,6 +1,6 @@
 // fake-agent: упрощённый «Pagurus» для офлайн-разработки ClawGym. Не модель, а сценарий:
 // процедуру берёт из прикладных скиллов своей тематики, учится на поправках оператора,
-// /case-capture пишет pending-кейс, /skill-curator переносит поправки в SKILL.md.
+// /skill:case-capture пишет pending-кейс, /skill:skill-curator переносит поправки в SKILL.md.
 // Строки результата — по INTEGRATION.md, чтобы проверять их разбор.
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -357,15 +357,16 @@ export class FakeAgent {
       this.mcp.reset();
       return 'Контекст сброшен. Готов к новому обращению.';
     }
-    if (t.startsWith('/case-capture')) {
+    const cmd = t.startsWith('/skill:') ? `/${t.slice('/skill:'.length)}` : t;
+    if (cmd === '/case-capture' || cmd.startsWith('/case-capture ')) {
       const d = this.dialog ?? this.lastDialog;
       if (!d || d.captured) return 'Case capture skipped: в диалоге не было обращения';
-      const ref = /request_ref=(\S+)/.exec(t)?.[1] ?? d.ref;
+      const ref = /request_ref=(\S+)/.exec(cmd)?.[1] ?? d.ref;
       const line = await this.ws.capture(d.topic, ref, d.corrections);
       d.captured = true;
       return `Сохраняю обращение для обучения.\n\`${line}\``;
     }
-    if (t.startsWith('/skill-curator')) {
+    if (cmd === '/skill-curator' || cmd.startsWith('/skill-curator ')) {
       const line = await this.ws.curator();
       return `Проход curator выполнен.\n${line}`;
     }

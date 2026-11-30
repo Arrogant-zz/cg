@@ -29,7 +29,9 @@ response:
 
 commands:
   # В оркестраторе request_ref стартового сообщения равен taskId — тот же идентификатор уходит в capture.
-  capture: /case-capture request_ref={{taskId}} category={{topic}}
+  # В AEFClaw скиллы обучения вызываются через префикс /skill:.
+  capture: /skill:case-capture request_ref={{taskId}} category={{topic}}
+  curator: /skill:skill-curator
 
 mcp:
   # Контракт, который ClawGym предъявляет агенту: tools/list стенда оркестратора.

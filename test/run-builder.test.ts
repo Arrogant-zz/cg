@@ -46,7 +46,7 @@ test('прямой запуск без config/runs/: одна корзина к�
     assert.equal(checkDone.status, 'completed');
     assert.equal(checkDone.lines[0].curatorPasses.length, 0, 'в проверке curator не запускается');
     assert.ok(
-      s.agentRequests.every((q) => !q.text.startsWith('/case-capture') && !q.text.startsWith('/skill-curator')),
+      s.agentRequests.every((q) => !q.text.startsWith('/skill:case-capture') && !q.text.startsWith('/skill:skill-curator') && !q.text.startsWith('/case-capture') && !q.text.startsWith('/skill-curator')),
       'в проверяющем прогоне поверх обучающей корзины нет capture и curator',
     );
     assert.equal(fs.readdirSync(path.join(cfgDir, 'runs')).length, 0, 'каталог config/runs/ не изменился');
@@ -66,7 +66,7 @@ test('прямой запуск без config/runs/: одна корзина к�
     assert.equal(afterRerun.status, 'completed');
     assert.equal(afterRerun.dorun.rerun.items.length, 0, 'после перезапуска технических сбоев не осталось');
     assert.ok(
-      s.agentRequests.every((q) => !q.text.startsWith('/case-capture') && !q.text.startsWith('/skill-curator')),
+      s.agentRequests.every((q) => !q.text.startsWith('/skill:case-capture') && !q.text.startsWith('/skill:skill-curator') && !q.text.startsWith('/case-capture') && !q.text.startsWith('/skill-curator')),
       'перезапуск сохранил режим checking',
     );
 
@@ -87,8 +87,8 @@ test('прямой запуск без config/runs/: одна корзина к�
     assert.equal(trainDone.lines[0].senderId, afterRerun.lines[0].senderId);
     assert.equal(trainDone.lines[0].curatorPasses.length, 1, 'выполнился финальный проход curator по переопределённой политике');
     assert.equal(trainDone.lines[0].curatorPasses[0].reason, 'final');
-    assert.ok(s.agentRequests.some((q) => q.text.startsWith('/case-capture')), 'в обучении уходили /case-capture');
-    assert.ok(s.agentRequests.some((q) => q.text.startsWith('/skill-curator')), 'в обучении уходил /skill-curator');
+    assert.ok(s.agentRequests.some((q) => q.text.startsWith('/skill:case-capture')), 'в обучении уходили /skill:case-capture');
+    assert.ok(s.agentRequests.some((q) => q.text.startsWith('/skill:skill-curator')), 'в обучении уходил /skill:skill-curator');
   } finally {
     await s.close();
     fs.rmSync(cfgDir, { recursive: true, force: true });

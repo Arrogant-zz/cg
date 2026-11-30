@@ -21,7 +21,8 @@ response:
     inputPath: $.result.task.metadata.usage.input_tokens
     outputPath: $.result.task.metadata.usage.output_tokens
 commands:
-  capture: /case-capture request_ref={{taskId}} category={{topic}}
+  capture: /skill:case-capture request_ref={{taskId}} category={{topic}}
+  curator: /skill:skill-curator
 mcp:
   contract: contracts/tools.json
 # Метка модели для снимка прогона: fake-agent — сценарий на разговорнике, без LLM.

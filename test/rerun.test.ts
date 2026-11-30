@@ -252,7 +252,7 @@ test('повтор на месте в обучении: capture и счётчи�
     const ex1 = await journal(s, run.id, 'L1-P01');
     const ex2 = await journal(s, run.id, 'L1-P01-2');
     assert.equal(ex1.item.steps.capture.status, 'not_sent', 'после неудачной попытки capture не уходил');
-    const captures = s.agentRequests.filter((r) => r.text.startsWith('/case-capture'));
+    const captures = s.agentRequests.filter((r) => r.text.startsWith('/skill:case-capture'));
     assert.equal(captures.length, cases(run).filter((i) => i.outcome !== 'technical').length, 'capture — один на позицию');
     assert.ok(captures.some((c) => c.text.includes(`request_ref=${ex2.taskIds[0]}`)), 'capture позиции — по итоговой попытке');
     assert.ok(!captures.some((c) => ex1.taskIds.some((t: string) => c.text.includes(t))));
@@ -498,7 +498,7 @@ test('продолжение обучающей линии с позиции о�
     assert.equal(d.resume.available, true, JSON.stringify(d.resume));
     assert.equal((await s.api('POST', `/api/runs/${id}/rerun`, {})).status, 409, 'перезапуск позиций — только у проверки');
 
-    const captured = s.agentRequests.filter((r) => r.text.startsWith('/case-capture')).length;
+    const captured = s.agentRequests.filter((r) => r.text.startsWith('/skill:case-capture')).length;
     const resumed = await s.api('POST', `/api/runs/${id}/resume`, { lines: [1] });
     assert.equal(resumed.status, 200, JSON.stringify(resumed.data));
     const after = await s.waitRun(id, 60_000);
@@ -506,7 +506,7 @@ test('продолжение обучающей линии с позиции о�
     const [, p2, p3] = cases(after);
     assert.deepEqual(p2.attempts.map((a: any) => a.status), ['stopped']);
     assert.ok(p2.outcome !== 'technical' && p3.outcome !== 'technical');
-    assert.equal(s.agentRequests.filter((r) => r.text.startsWith('/case-capture')).length, captured + 2, 'capture после каждой продолженной позиции');
+    assert.equal(s.agentRequests.filter((r) => r.text.startsWith('/skill:case-capture')).length, captured + 2, 'capture после каждой продолженной позиции');
     const passes = after.lines[0].curatorPasses;
     assert.ok(passes.some((p: any) => p.reason === 'every' && p.afterPos === 2 && p.status === 'ok'), 'проход curator после первой продолженной позиции');
     assert.ok(passes.some((p: any) => p.reason === 'final' && p.status === 'ok'), JSON.stringify(passes));
@@ -536,7 +536,7 @@ test('продолжение: технический сбой в середин�
 });
 
 test('продолжение: линия остановлена во время финального прохода — продолжение выполняет только его', async () => {
-  const s = await stand(config(), { FAKE_AGENT_SLOW_ON: '^/skill-curator', FAKE_AGENT_SLOW_MS: '1500' });
+  const s = await stand(config(), { FAKE_AGENT_SLOW_ON: '^/skill:skill-curator', FAKE_AGENT_SLOW_MS: '1500' });
   try {
     const id = await start(s, 'one-train');
     await until(async () => (await detail(s, id)).lines[0].curatorPasses.some((p: any) => p.status === 'running'), 20000, 'финальный проход');
@@ -553,7 +553,7 @@ test('продолжение: линия остановлена во время 
     const final = after.lines[0].curatorPasses.filter((p: any) => p.reason === 'final');
     assert.equal(final.length, 2, JSON.stringify(final.map((p: any) => p.status)));
     assert.ok(['ok', 'skipped'].includes(final[1].status), final[1].status);
-    assert.ok(s.agentRequests.slice(before).every((r) => r.text === '/reset' || r.text.startsWith('/skill-curator')), 'кейсы не повторялись');
+    assert.ok(s.agentRequests.slice(before).every((r) => r.text === '/reset' || r.text.startsWith('/skill:skill-curator')), 'кейсы не повторялись');
     assert.deepEqual((await detail(s, id)).dorun.resume.lines, [], 'финальный проход выполнен — продолжать нечего');
   } finally {
     await s.close();

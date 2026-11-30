@@ -7,6 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { AgentClient, type AgentError } from '../src/agent/client.js';
+import { parseCapture, parseCurator } from '../src/agent/commands.js';
 import type { HttpExchange } from '../src/util/httplog.js';
 import { loadRegistry } from '../src/config/loader.js';
 import { sessionKey } from '../src/results/store.js';
@@ -133,7 +134,7 @@ test('прерванный ход: агент не освободил сесси
 });
 
 test('проход curator: обмен /skill-curator виден в записи прохода до ответа агента, со сроком CURATOR_TIMEOUT_MS', async () => {
-  const s = await startStand({ CURATOR_TIMEOUT_MS: '20000', FAKE_AGENT_SLOW_ON: '^/skill-curator$', FAKE_AGENT_SLOW_MS: '2000' });
+  const s = await startStand({ CURATOR_TIMEOUT_MS: '20000', FAKE_AGENT_SLOW_ON: '^/skill:skill-curator$', FAKE_AGENT_SLOW_MS: '2000' });
   try {
     const { data } = await s.api('POST', '/api/runs', { config: 'demo-train' });
     const held = await until(async () => {
@@ -189,6 +190,32 @@ test('ожидания в API: ход агента со сроком TURN_TIMEOU
     const file = path.join(s.app.store.sessionsDir, `${sessionKey(id)}.json`);
     const saved = await until(async () => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null), 5000, 'запись сессии');
     assert.ok(!('waits' in saved) && !('waits' in saved.execution), 'в запись сессии ожидания не входят');
+  } finally {
+    await s.close();
+  }
+});
+
+test('fake-agent: команды обучения принимаются с префиксом /skill: и в прежнем виде без префикса', async () => {
+  const s = await startStand();
+  try {
+    const client = new AgentClient(s.app.registry.agents.get('fake-agent')!, s.app.env.raw, s.app.env.allowedHosts);
+    const send = (senderId: string, taskId: string, text: string) => client.send({ text, taskId, senderId, timeoutMs: 10_000 });
+    const start = 'Новое обращение.\nТематика: Карты / Блокировка суммы\nrequest_ref: ';
+
+    for (const [label, capturePrefix, curatorCmd] of [
+      ['skill', '/skill:case-capture', '/skill:skill-curator'],
+      ['legacy', '/case-capture', '/skill-curator'],
+    ] as const) {
+      const senderId = `lab-prefix-${label}`;
+      const taskId = `task-${label}-1`;
+      await send(senderId, taskId, '/reset');
+      await send(senderId, taskId, `${start}${taskId}`);
+      const cap = await send(senderId, taskId, `${capturePrefix} request_ref=${taskId} category=Карты / Блокировка суммы`);
+      assert.equal(parseCapture(cap.text).kind, 'captured', `capture распознан для варианта ${label}: ${cap.text}`);
+      await send(senderId, taskId, '/reset');
+      const cur = await send(senderId, taskId, curatorCmd);
+      assert.equal(parseCurator(cur.text).kind, 'complete', `curator распознан для варианта ${label}: ${cur.text}`);
+    }
   } finally {
     await s.close();
   }

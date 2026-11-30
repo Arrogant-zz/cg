@@ -233,10 +233,10 @@ response:
   statusPath: $.result.task.status.state
   errorPath: $.error.message          # JSON-RPC error
   usage: { inputPath: …, outputPath: …, totalPath: … }   # у AEFClaw путь неизвестен — «нет данных»
-commands:                             # по умолчанию — тексты из INTEGRATION.md
+commands:                             # по умолчанию — тексты AEFClaw (CONTRACTS.md, раздел 6)
   reset: /reset
-  capture: /case-capture request_ref={{taskId}} category={{topic}}   # {{taskId}} — x-task-id стартового сообщения; {{requestRef}} — HMAC по INTEGRATION.md
-  curator: /skill-curator
+  capture: /skill:case-capture request_ref={{taskId}} category={{topic}}   # {{taskId}} — x-task-id стартового сообщения; {{requestRef}} — HMAC по INTEGRATION.md
+  curator: /skill:skill-curator
 mcp: { contract: contracts/tools.json }   # x-task-id и версию протокола MCP-сервер выбирает сам для всех агентов — CONTRACTS.md, раздел 4
 model: задана развёртыванием AEFClaw   # метка для снимка и сравнения: модель задаёт сборка, ClawGym её не переключает
 sessions: { max: 3 }

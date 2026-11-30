@@ -344,8 +344,10 @@ test('явный шаг curator без блока curator: перед запус
   try {
     fs.cpSync(CONFIG, dir, { recursive: true });
     // Подключение без /skill-curator: fake-agent с пустой командой.
-    const agent = fs.readFileSync(path.join(dir, 'agents/fake-agent.yaml'), 'utf8').replace(/^id: fake-agent$/m, 'id: no-curator').replace(/^commands:$/m, 'commands:\n  curator: ""');
-    fs.writeFileSync(path.join(dir, 'agents/no-curator.yaml'), agent);
+    const agent = YAML.parse(fs.readFileSync(path.join(dir, 'agents/fake-agent.yaml'), 'utf8'));
+    agent.id = 'no-curator';
+    agent.commands = { ...(agent.commands ?? {}), curator: '' };
+    fs.writeFileSync(path.join(dir, 'agents/no-curator.yaml'), YAML.stringify(agent));
     fs.writeFileSync(path.join(dir, 'baskets/explicit.yaml'), 'id: explicit\ntitle: Явный шаг\ntype: training\nitems:\n  - solution: spasibo-bonus-missing/explain-now\n  - curator: true\n');
     fs.writeFileSync(path.join(dir, 'baskets/no-passes.yaml'), 'id: no-passes\ntitle: Без проходов\ntype: training\ncurator: { every: 0 }\nitems:\n  - solution: spasibo-bonus-missing/explain-now\n');
     for (const id of ['explicit', 'no-passes']) fs.writeFileSync(path.join(dir, `runs/${id}.yaml`), `id: ${id}\nbasket: ${id}\nagent: no-curator\nmodels: { operator: fake-operator, judge: fake-judge }\n`);
@@ -359,6 +361,27 @@ test('явный шаг curator без блока curator: перед запус
     const noPasses = resolveRun(reg, env, 'no-passes');
     assert.equal(curatorError(noPasses), undefined, 'блок curator есть, а проходов нет — команда не нужна');
     assert.equal(noPasses.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('подключение без блока commands получает служебные команды AEFClaw по умолчанию', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawgym-default-cmds-'));
+  try {
+    fs.cpSync(CONFIG, dir, { recursive: true });
+    const raw = YAML.parse(fs.readFileSync(path.join(dir, 'agents/aef-claw.yaml'), 'utf8'));
+    raw.id = 'default-cmds';
+    delete raw.commands;
+    fs.writeFileSync(path.join(dir, 'agents/default-cmds.yaml'), YAML.stringify(raw));
+    const reg = await loadRegistry(dir);
+    const agent = reg.agents.get('default-cmds');
+    assert.ok(agent, 'подключение загрузилось без блока commands');
+    assert.deepEqual(agent!.commands, {
+      reset: '/reset',
+      capture: '/skill:case-capture request_ref={{taskId}} category={{topic}}',
+      curator: '/skill:skill-curator',
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

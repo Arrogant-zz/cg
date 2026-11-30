@@ -122,7 +122,7 @@ test('tools/list как у оркестратора; выключенный ин
     await until(async () => ((await get()).busy === null ? true : null), 30000, 'конец хода агента');
     assert.equal((await s.api('POST', `/api/manual/${id}/command`, { name: 'capture' })).status, 200);
     const cmd = await until(async () => (await get()).execution.events.find((e: any) => e.type === 'command' && e.name === 'capture'), 20000, 'capture');
-    assert.equal(cmd.text, `/case-capture request_ref=${taskId} category=СберСпасибо / Начисление бонусов`);
+    assert.equal(cmd.text, `/skill:case-capture request_ref=${taskId} category=СберСпасибо / Начисление бонусов`);
   } finally {
     await s.close();
   }
