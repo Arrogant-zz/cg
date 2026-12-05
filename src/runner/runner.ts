@@ -41,6 +41,22 @@ import { logger } from '../util/log.js';
 
 const log = logger('runner');
 
+export const MAX_RUN_TITLE_LENGTH = 200;
+
+/** Нормализация и проверка названия прогона: одна строка, не пустая, не длиннее MAX_RUN_TITLE_LENGTH символов. */
+export function normalizeRunTitle(raw: unknown): string {
+  if (typeof raw !== 'string') throw new HttpError(400, 'Поле title должно быть строкой');
+  const cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim();
+  if (!cleaned) throw new HttpError(400, 'Название прогона не может быть пустым');
+  if (cleaned.length > MAX_RUN_TITLE_LENGTH) {
+    throw new HttpError(400, `Название прогона не должно быть длиннее ${MAX_RUN_TITLE_LENGTH} символов`);
+  }
+  return cleaned;
+}
+
 /** Что дозапуск выполняет в линии: элементы корзины по индексу; forceFinal — финальный проход, даже если счётчик пуст. */
 interface LineJob {
   indexes: Set<number>;
@@ -227,6 +243,26 @@ export class RunManager {
     const r = this.runs.get(id);
     if (!r) throw new HttpError(404, `Прогон #${id} не найден`);
     return r;
+  }
+
+  /** Переименование прогона в любом статусе: меняется только title в run.json, снимок и ход выполнения не затрагиваются. */
+  async rename(id: number, rawTitle: unknown): Promise<RunRecord> {
+    const run = this.get(id);
+    const title = normalizeRunTitle(rawTitle);
+    if (run.title === title) return run;
+    const prev = run.title;
+    run.title = title;
+    try {
+      await this.app.store.saveRun(run);
+    } catch (e) {
+      if (run.title === title) run.title = prev;
+      throw e;
+    }
+    if (this.runs.has(id)) {
+      this.publish(run);
+      log.info(`Прогон #${id} переименован`);
+    }
+    return run;
   }
 
   liveExecution(runId: number, name: string): Execution | undefined {

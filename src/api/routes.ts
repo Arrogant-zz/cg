@@ -8,6 +8,7 @@ import { compareRuns } from '../results/compare.js';
 import { isExecName, runKey } from '../results/store.js';
 import * as v from './views.js';
 import type { RunOverrides, RunSpecInput } from '../runner/resolve.js';
+import { normalizeRunTitle } from '../runner/runner.js';
 import type { BasketType, CuratorPolicy, Limits } from '../config/types.js';
 
 /** Номер прогона или сессии — только цифры в пределах безопасного целого: Number() принял бы «1e0» и «0x1» и округлил бы большое число. */
@@ -152,6 +153,15 @@ function parseRunSpec(b: Record<string, unknown>): RunSpecInput {
   return out;
 }
 
+/** Разбор тела PATCH /api/runs/:id: допускается только поле title. */
+function parseRunPatch(b: Record<string, unknown>): { title: string } {
+  for (const k of Object.keys(b)) {
+    if (k !== 'title') throw new HttpError(400, `Неизвестное поле «${k}»: разрешено только title`);
+  }
+  if (!('title' in b)) throw new HttpError(400, 'Нужно поле title');
+  return { title: normalizeRunTitle(b.title) };
+}
+
 export function buildRoutes(app: App): Router {
   const r = new Router();
 
@@ -209,6 +219,11 @@ export function buildRoutes(app: App): Router {
   r.get('/api/runs/:id', async ({ params }) => {
     const run = app.runs.get(num(params.id));
     return v.runDetail(run, await app.runs.dorun(run));
+  });
+  r.patch('/api/runs/:id', async ({ params, body }) => {
+    const id = num(params.id);
+    const { title } = parseRunPatch(await body());
+    return v.runListItem(await app.runs.rename(id, title));
   });
   r.post('/api/runs/:id/stop', async ({ params }) => v.runListItem(await app.runs.stop(num(params.id))));
   // Дозапуск завершённого прогона (решение владельца от 12.11.2026): перезапуск позиций проверки, продолжение линий обучения, переоценка.

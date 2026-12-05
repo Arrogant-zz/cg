@@ -62,6 +62,7 @@ const P = {
   send: '<path d="M5 12l14.5-7-5 15-3-6z"/><path d="M11.5 14l8-9"/>',
   swap: '<path d="M4.5 9h14M15 5.5L18.5 9 15 12.5"/><path d="M19.5 15h-14M9 11.5L5.5 15 9 18.5"/>',
   layers: '<path d="M12 4l8.5 4.3L12 12.6 3.5 8.3z"/><path d="M3.5 12.2L12 16.5l8.5-4.3"/><path d="M3.5 16L12 20.3l8.5-4.3"/>',
+  pencil: '<path d="M16.5 4.5l3 3L8 19l-4 1 1-4L16.5 4.5z"/><path d="M14 7l3 3"/>',
 };
 export const icon = (name, cls = '') => raw(`<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[name] ?? ''}</svg>`);
 
@@ -140,6 +141,7 @@ export async function api(method, path, body) {
 }
 export const get = (p) => api('GET', p);
 export const post = (p, b = {}) => api('POST', p, b);
+export const patch = (p, b = {}) => api('PATCH', p, b);
 export const del = (p) => api('DELETE', p);
 
 const listeners = new Set();

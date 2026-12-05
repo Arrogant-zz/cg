@@ -5,6 +5,7 @@ import {
   icon,
   get,
   post,
+  patch,
   typeBadge,
   runStatus,
   fmtDate,
@@ -38,6 +39,53 @@ import {
 } from '../lib.js';
 
 export const title = (ctx) => `Прогон #${ctx.params[0]}`;
+
+const MAX_TITLE_LENGTH = 200;
+
+function normalizeTitle(s) {
+  return String(s ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim();
+}
+
+function clearEditState(ctx) {
+  ctx.state.editingTitle = false;
+  ctx.state.titleDraft = undefined;
+  ctx.state.titleOrig = undefined;
+  ctx.state.titleError = null;
+  ctx.state.titleSaving = false;
+}
+
+function focusTitleInput() {
+  if (typeof document === 'undefined') return;
+  const input = document.getElementById('run-title-input');
+  if (!input) return;
+  input.focus?.({ preventScroll: true });
+  const len = input.value?.length ?? 0;
+  input.setSelectionRange?.(len, len);
+}
+
+function titleBlock(run, ctx) {
+  if (!ctx.state.editingTitle) {
+    return html`<div class="title-row">
+<h1 class="h1">#${run.id} ${run.title}</h1>
+<button class="btn ghost ib title-btn" type="button" data-action="editTitle" data-title="${run.title}" aria-label="Переименовать прогон" title="Переименовать прогон">${icon('pencil')}</button>
+</div>`;
+  }
+  const draft = ctx.state.titleDraft ?? run.title;
+  const err = ctx.state.titleError ?? null;
+  const saving = !!ctx.state.titleSaving;
+  return html`<div class="col" style="gap: 6px; width: 100%">
+<div class="title-edit">
+<span class="title-num">#${run.id}</span>
+<input class="input title-input${err ? ' invalid' : ''}" id="run-title-input" type="text" maxlength="${MAX_TITLE_LENGTH}" value="${draft}" aria-label="Название прогона"${err ? raw(' aria-invalid="true" aria-describedby="run-title-err"') : ''}${saving ? raw(' disabled') : ''} data-enter="saveTitle">
+<button class="btn pri ib" type="button" data-action="saveTitle" data-title-ctrl="1" aria-label="Сохранить название" title="Сохранить название"${saving ? raw(' disabled') : ''}>${icon('check')}</button>
+<button class="btn ghost ib" type="button" data-action="cancelTitle" data-title-ctrl="1" aria-label="Отменить переименование" title="Отменить переименование"${saving ? raw(' disabled') : ''}>${icon('x')}</button>
+</div>
+${err ? html`<span class="title-err" id="run-title-err" role="alert">${err}</span>` : ''}
+</div>`;
+}
 
 function strip(run) {
   const s = run.settings;
@@ -376,6 +424,7 @@ function headerActions(run) {
 export async function render(ctx) {
   const id = ctx.params[0];
   const run = await get(`/api/runs/${id}`);
+  ctx.state.lastRunTitle = run.title;
   const lineIdx = ctx.state.line && run.lines.some((l) => l.index === ctx.state.line) ? ctx.state.line : run.lines.find((l) => l.status === 'running')?.index ?? 1;
   const line = run.lines.find((l) => l.index === lineIdx);
   const running = run.status === 'running' || run.status === 'queued';
@@ -394,7 +443,7 @@ export async function render(ctx) {
   const head = html`<div class="col" style="gap: 14px">
 <nav class="crumbs" aria-label="Путь"><a href="/">Прогоны</a>${icon('chevRight', 's14')}<span>#${run.id}</span></nav>
 <header class="ph">
-<div class="ph-t"><div class="row" style="gap: 12px">${typeBadge(run.type)}${runStatus(run, statusExtra)}${sourceBadge}</div><h1 class="h1">#${run.id} ${run.title}</h1>${run.error ? html`<p class="lede" style="color: #4B3BA0">${run.error}</p>` : ''}</div>
+<div class="ph-t"><div class="row" style="gap: 12px">${typeBadge(run.type)}${runStatus(run, statusExtra)}${sourceBadge}</div>${titleBlock(run, ctx)}${run.error ? html`<p class="lede" style="color: #4B3BA0">${run.error}</p>` : ''}</div>
 ${headerActions(run)}
 </header>
 ${strip(run)}
@@ -447,9 +496,110 @@ ${line.curatorPasses.length ? html`<div class="pass3">${line.curatorPasses.map(c
 ${snapshot(run, ctx)}`;
 }
 
-export const refreshOn = (msg, ctx) => msg.topic === `run:${ctx.params[0]}`;
+export const refreshOn = (msg, ctx) => msg.topic === `run:${ctx.params[0]}` && !ctx.state.editingTitle;
+
+/** Сохраняет изменённое название прогона; при пустом вводе на blur откатывает, а при явном сохранении показывает ошибку. */
+async function commitTitle(ctx, { fromBlur = false } = {}) {
+  if (!ctx.state.editingTitle || ctx.state.titleSaving) return;
+  const input = typeof document !== 'undefined' ? document.getElementById('run-title-input') : null;
+  const rawVal = input ? input.value : (ctx.state.titleDraft ?? '');
+  ctx.state.titleDraft = rawVal;
+  const next = normalizeTitle(rawVal);
+  if (!next) {
+    if (fromBlur) {
+      clearEditState(ctx);
+      return ctx.rerender();
+    }
+    ctx.state.titleError = 'Введите название прогона';
+    await ctx.rerender();
+    focusTitleInput();
+    return;
+  }
+  if (next.length > MAX_TITLE_LENGTH) {
+    ctx.state.titleError = `Название не должно быть длиннее ${MAX_TITLE_LENGTH} символов`;
+    await ctx.rerender();
+    focusTitleInput();
+    return;
+  }
+  if (next === ctx.state.titleOrig) {
+    clearEditState(ctx);
+    return ctx.rerender();
+  }
+  ctx.state.titleSaving = true;
+  ctx.state.titleError = null;
+  try {
+    await patch(`/api/runs/${ctx.params[0]}`, { title: next });
+    clearEditState(ctx);
+    return ctx.rerender();
+  } catch (e) {
+    ctx.state.titleSaving = false;
+    ctx.state.titleError = e?.message ?? 'Не удалось сохранить название';
+    toast(ctx.state.titleError, true);
+    await ctx.rerender();
+    focusTitleInput();
+  }
+}
+
+export function mount(main, ctx) {
+  const onInput = (ev) => {
+    if (ev.target?.id !== 'run-title-input') return;
+    ctx.state.titleDraft = ev.target.value;
+    if (ctx.state.titleError) {
+      ctx.state.titleError = null;
+      ev.target.classList?.remove('invalid');
+      ev.target.removeAttribute?.('aria-invalid');
+      ev.target.removeAttribute?.('aria-describedby');
+      main.querySelector?.('#run-title-err')?.remove();
+    }
+  };
+  const onKeyDown = (ev) => {
+    if (ev.key !== 'Escape' || !ctx.state.editingTitle) return;
+    if (ev.target?.id !== 'run-title-input' && !ev.target?.closest?.('.title-edit')) return;
+    ev.preventDefault();
+    void actions.cancelTitle(ev.target, ctx);
+  };
+  const onMouseDown = (ev) => {
+    // Предотвращаем blur поля ввода до клика по кнопкам «Сохранить» и «Отмена»,
+    // чтобы «Отмена» не вызывала автосохранение, а «Сохранить» не отправляло двойной PATCH.
+    if (ev.target?.closest?.('[data-title-ctrl]')) ev.preventDefault();
+  };
+  const onFocusOut = (ev) => {
+    if (ev.target?.id !== 'run-title-input') return;
+    if (!ctx.state.editingTitle || ctx.state.titleSaving) return;
+    if (ev.relatedTarget?.closest?.('[data-title-ctrl]')) return;
+    void commitTitle(ctx, { fromBlur: true });
+  };
+  main.addEventListener('input', onInput);
+  main.addEventListener('keydown', onKeyDown);
+  main.addEventListener('mousedown', onMouseDown);
+  main.addEventListener('focusout', onFocusOut);
+  return () => {
+    main.removeEventListener('input', onInput);
+    main.removeEventListener('keydown', onKeyDown);
+    main.removeEventListener('mousedown', onMouseDown);
+    main.removeEventListener('focusout', onFocusOut);
+  };
+}
 
 export const actions = {
+  async editTitle(el, ctx) {
+    const orig = el?.dataset?.title ?? ctx.state.lastRunTitle ?? '';
+    ctx.state.editingTitle = true;
+    ctx.state.titleOrig = orig;
+    ctx.state.titleDraft = orig;
+    ctx.state.titleError = null;
+    ctx.state.titleSaving = false;
+    await ctx.rerender();
+    focusTitleInput();
+  },
+  async saveTitle(el, ctx) {
+    await commitTitle(ctx, { fromBlur: false });
+  },
+  async cancelTitle(el, ctx) {
+    if (ctx.state.titleSaving) return;
+    clearEditState(ctx);
+    return ctx.rerender();
+  },
   line(el, ctx) {
     ctx.state.line = Number(el.dataset.line);
     return ctx.rerender();

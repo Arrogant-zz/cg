@@ -44,6 +44,9 @@ export class Router {
   post(p: string, h: Handler) {
     return this.add('POST', p, h);
   }
+  patch(p: string, h: Handler) {
+    return this.add('PATCH', p, h);
+  }
   delete(p: string, h: Handler) {
     return this.add('DELETE', p, h);
   }
@@ -93,9 +96,9 @@ export class Router {
       return true;
     }
     if (!m) return false;
-    // POST — только с телом JSON. Такой запрос с чужой страницы браузер шлёт лишь после OPTIONS, а стенд его не разрешает:
-    // форма или fetch без CORS не запустят прогон и не напишут в ручную сессию от имени сотрудника. DELETE без OPTIONS не уходит и так.
-    if (req.method === 'POST' && !isJson(req.headers['content-type'])) {
+    // POST и PATCH — только с телом JSON. Такой запрос с чужой страницы браузер шлёт лишь после OPTIONS, а стенд его не разрешает:
+    // форма или fetch без CORS не запустят прогон, не переименуют его и не напишут в ручную сессию от имени сотрудника. DELETE без OPTIONS не уходит и так.
+    if ((req.method === 'POST' || req.method === 'PATCH') && !isJson(req.headers['content-type'])) {
       sendJson(res, 415, { error: 'Нужен заголовок Content-Type: application/json' });
       return true;
     }
